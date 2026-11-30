@@ -250,6 +250,13 @@ class MemoryEnrichmentRepository:
             record.next_retry_at = None
             record.lease_expires_at = None
             record.updated_at = now
+            from app.repositories.memory_embedding_repository import (
+                MemoryEmbeddingRepository,
+            )
+
+            MemoryEmbeddingRepository(self.session).enqueue_for_memory(
+                claim.memory_id, now
+            )
             self.session.commit()
             return True
         except Exception:

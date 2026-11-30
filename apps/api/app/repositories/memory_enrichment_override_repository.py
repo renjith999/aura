@@ -14,6 +14,7 @@ class MemoryEnrichmentOverrideRepository:
         memory_id: str,
         values: dict[str, object],
         clear_fields: list[str],
+        commit: bool = True,
     ) -> dict[str, object] | None:
         """Merge a manual patch while serializing edits on the parent memory."""
         try:
@@ -47,7 +48,8 @@ class MemoryEnrichmentOverrideRepository:
             else:
                 record.overrides = overrides
 
-            self.session.commit()
+            if commit:
+                self.session.commit()
             return overrides
         except Exception:
             self.session.rollback()

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.auth import CurrentUserId
 from app.core.database import get_db_session
 from app.prompts.memory_enrichment.registry import get_memory_enrichment_prompt
+from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
 from app.repositories.memory_enrichment_override_repository import (
     MemoryEnrichmentOverrideRepository,
 )
@@ -162,7 +163,10 @@ def correct_memory_enrichment(
         memory_id,
         patch,
         data.clear_overrides,
+        commit=False,
     )
+    MemoryEmbeddingRepository(session).enqueue_for_memory(memory_id)
+    session.commit()
     if enrichment is None:
         background_tasks.add_task(
             process_memory_enrichment,

@@ -14,18 +14,23 @@ from app.api.routes.auth import router as auth_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.memories import router as memories_router
 from app.core.config import settings
+from app.services.memory_embedding_tasks import run_memory_embedding_worker
 from app.services.memory_enrichment_tasks import run_memory_enrichment_worker
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     worker = asyncio.create_task(run_memory_enrichment_worker())
+    embedding_worker = asyncio.create_task(run_memory_embedding_worker())
     try:
         yield
     finally:
         worker.cancel()
+        embedding_worker.cancel()
         with suppress(asyncio.CancelledError):
             await worker
+        with suppress(asyncio.CancelledError):
+            await embedding_worker
 
 
 logging.basicConfig(

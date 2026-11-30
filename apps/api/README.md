@@ -330,6 +330,30 @@ field to its AI-generated value, name it in `clear_overrides`. Corrections never
 change the original memory content. Existing enrichment rows are migrated as
 completed.
 
+### Memory embedding input and lifecycle
+
+Memory embeddings use the versioned `memory-v1` source format. The canonical source
+is a compact UTF-8 JSON array of ordered field pairs: format, normalized title,
+normalized original content, and (when available) the effective summary. Text is
+normalized to Unicode NFC, CRLF/CR line endings become LF, and only outer whitespace
+is trimmed. The rendered provider input uses the same fixed field order and labels.
+The SHA-256 fingerprint is calculated from the canonical JSON, not the rendered text.
+
+Enrichment in `pending` or `failed` state does not block indexing: the title and
+original content are indexed, with an effective user summary included immediately
+when present. A completed enrichment contributes its effective summary. Summary
+changes can enqueue a new embedding; category, tags, entities, memory type,
+importance, favorite state, and owner are stored as structured metadata and do not
+cause an embedding provider call by themselves. Provider, model, and dimensions
+identify the vector space independently of the source fingerprint.
+
+Embedding jobs and the last successful vector are stored in `memory_embeddings`,
+separate from memory content and enrichment records. A claim token, lease, and source
+fingerprint are checked before saving results. Changed inputs invalidate the claim;
+the old successful vector remains stored until a newer result is accepted. The API
+worker synchronizes existing memories at startup to backfill missing inputs and
+refresh them after source-format or provider changes.
+
 ## Python checks
 
 Run from `apps/api/`:

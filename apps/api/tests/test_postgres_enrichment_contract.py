@@ -151,12 +151,14 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
     engine.dispose()
 
 
+
 def test_postgres_memory_embedding_vector_migration(postgres_schema):
     scoped_url, schema = postgres_schema
     config = Config(str(API_ROOT / "alembic.ini"))
     command.upgrade(config, "d73a49c1f208")
     engine = create_engine(scoped_url)
     now = datetime.now(UTC)
+
     with engine.begin() as connection:
         connection.execute(
             text(
@@ -183,12 +185,107 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
 
     command.upgrade(config, "head")
     inspector = inspect(engine)
+
     columns = {
         item["name"]: item
         for item in inspector.get_columns("memory_embeddings", schema=schema)
     }
     assert columns["vector"]["type"].__class__.__name__.lower() == "vector"
     assert "input_text" not in columns
+
+    # Strategy identity is the composite primary key.
+    primary_key = inspector.get_pk_constraint("memory_embeddings", schema=schema)
+    assert primary_key["constrained_columns"] == [
+        "memory_id",
+        "provider",
+        "model",
+        "dimensions",
+    ]
+
+    # Required named check constraints and their key expressions.
+    checks = {
+        item["name"]: " ".join(item["sqltext"].lower().split())
+        for item in inspector.get_check_constraints("memory_embeddings", schema=schema)
+    }
+
+    assert "ck_memory_embeddings_status" in checks
+    assert all(
+        status in checks["ck_memory_embeddings_status"]
+        for status in ("pending", "processing", "completed", "failed")
+    )
+
+    assert "ck_memory_embeddings_attempt_count" in checks
+    assert "attempt_count >= 0" in checks["ck_memory_embeddings_attempt_count"]
+
+    assert "ck_memory_embeddings_dimensions" in checks
+    assert "dimensions > 0" in checks["ck_memory_embeddings_dimensions"]
+
+    assert "ck_memory_embeddings_source_fingerprint" in checks
+    # The named fingerprint constraint is verified behaviorally below.
+    assert "ck_memory_embeddings_source_fingerprint" in checks
+
+    assert "ck_memory_embeddings_vector_dimensions" in checks
+    vector_check = checks["ck_memory_embeddings_vector_dimensions"]
+    assert "vector is null" in vector_check
+    assert "vector_dims(vector) = dimensions" in vector_check
+
+    assert "ck_memory_embeddings_completed_is_current" in checks
+    completed_check = checks["ck_memory_embeddings_completed_is_current"]
+    # PostgreSQL's inspector may render casts and omit spaces around operators.
+    # Normalize formatting, then check each required clause independently.
+    normalized_completed_check = (
+        completed_check.replace("::text", "")
+        .replace("(", "")
+        .replace(")", "")
+        .replace(" ", "")
+    )
+    assert "status<>'completed'" in normalized_completed_check
+    assert "vectorisnotnull" in normalized_completed_check
+    assert "indexed_source_fingerprint=source_fingerprint" in normalized_completed_check
+    assert "indexed_input_version=input_version" in normalized_completed_check
+    assert "indexed_provider=provider" in normalized_completed_check
+    assert "indexed_model=model" in normalized_completed_check
+
+    # Required partial queue indexes, including their predicates.
+    index_rows = inspector.get_indexes("memory_embeddings", schema=schema)
+    indexes = {item["name"]: item for item in index_rows}
+
+    expected_indexes = {
+        "ix_memory_embeddings_pending_queue": (
+            ["created_at", "memory_id"],
+            "status = 'pending'",
+        ),
+        "ix_memory_embeddings_failed_queue": (
+            ["next_retry_at", "created_at"],
+            "status = 'failed'",
+        ),
+        "ix_memory_embeddings_processing_lease": (
+            ["lease_expires_at"],
+            "status = 'processing'",
+        ),
+    }
+
+    for index_name, (expected_columns, expected_predicate) in expected_indexes.items():
+        assert index_name in indexes
+        index = indexes[index_name]
+        assert index["column_names"] == expected_columns
+        assert index.get("dialect_options", {}).get("postgresql_where") is not None
+
+        predicate = str(index["dialect_options"]["postgresql_where"]).lower()
+        normalized_predicate = (
+            predicate.replace("::text", "")
+            .replace("(", "")
+            .replace(")", "")
+            .replace(" ", "")
+        )
+        normalized_expected_predicate = (
+            expected_predicate.lower()
+            .replace("(", "")
+            .replace(")", "")
+            .replace(" ", "")
+        )
+        assert normalized_expected_predicate in normalized_predicate
+
     with engine.begin() as connection:
         row = connection.execute(
             text(
@@ -198,6 +295,7 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
         ).one()
         assert row[:4] == ("completed", "openai", "text-embedding-3-small", 3)
         assert row.vector.strip("[]").split(",") == ["0.1", "0.2", "0.3"]
+
         assert (
             connection.scalar(
                 text("SELECT extname FROM pg_extension WHERE extname='vector'")
@@ -205,10 +303,53 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
             == "vector"
         )
 
+    # Duplicate strategy identity must be rejected by the composite primary key.
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO memory_embeddings "
+                    "(memory_id,provider,model,dimensions,status,input_version,"
+                    "source_fingerprint,desired_metadata_json,created_at,updated_at) "
+                    "VALUES ('embedding-memory','openai','text-embedding-3-small',3,"
+                    "'pending','memory-v1',:fingerprint,'{}'::jsonb,:now,:now)"
+                ),
+                {"fingerprint": "b" * 64, "now": now},
+            )
+
+    # A vector with 2 values must not be accepted for a 3-dimensional strategy.
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO memory_embeddings "
+                    "(memory_id,provider,model,dimensions,status,input_version,"
+                    "source_fingerprint,vector,desired_metadata_json,created_at,updated_at) "
+                    "VALUES ('embedding-memory','test-provider','test-model',3,'pending',"
+                    "'memory-v1',:fingerprint,'[0.1,0.2]'::vector,'{}'::jsonb,:now,:now)"
+                ),
+                {"fingerprint": "c" * 64, "now": now},
+            )
+
+    # A 63-character source fingerprint must be rejected by the named check.
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO memory_embeddings "
+                    "(memory_id,provider,model,dimensions,status,input_version,"
+                    "source_fingerprint,desired_metadata_json,created_at,updated_at) "
+                    "VALUES ('embedding-memory','fingerprint-test','test-model',3,'pending',"
+                    "'memory-v1',:fingerprint,'{}'::jsonb,:now,:now)"
+                ),
+                {"fingerprint": "d" * 63, "now": now},
+            )
+
     with pytest.raises(
         RuntimeError, match="Cannot downgrade memory embedding strategies"
     ):
         command.downgrade(config, "d73a49c1f208")
+
     assert "vector" in {
         row[0]
         for row in engine.connect().execute(text("SELECT extname FROM pg_extension"))
@@ -219,6 +360,9 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
 def test_postgres_concurrent_workers_claim_one_job(postgres_schema):
     scoped_url, _schema = postgres_schema
     engine = create_engine(scoped_url, pool_size=4, max_overflow=0)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+
     Base.metadata.create_all(engine)
     with Session(engine) as session:
         memory = Memory(

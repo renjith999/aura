@@ -212,6 +212,7 @@ Settings are loaded from environment variables or `apps/api/.env`; environment v
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embeddings model. |
 | `OPENAI_EMBEDDING_DIMENSIONS` | `1536` | OpenAI vector size; validate against the selected model. |
 | `SENTENCE_TRANSFORMERS_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local model; defaults to 384 dimensions. |
+| `SENTENCE_TRANSFORMERS_DIMENSIONS` | `384` | Required configured vector size for the selected local model; provider output must match. |
 | `OPENAI_API_KEY`                                                                                                                                                                                                               | Empty                   | Optional at startup; required for `/chat` and provider-backed memory enrichment |
 | `OPENAI_PRICING_VERSION`                                                                                                                                                                                                       | `unconfigured`          | Version label copied into each enrichment attempt record                        |
 | `OPENAI_MODEL_PRICING`                                                                                                                                                                                                         | `{}`                    | JSON model-to-rate map; unset rates leave cost estimates unavailable            |
@@ -223,7 +224,7 @@ Settings are loaded from environment variables or `apps/api/.env`; environment v
 | `WEB_ORIGIN`                                                                                                                                                                                                                   | `http://localhost:5173` | HTTP(S) browser origin allowed by CORS                                          |
 | Production requires `ENVIRONMENT=production` and an explicitly configured server database URL; SQLite is rejected. The OpenAI key and database URL are held as redacted secret settings. Invalid settings fail during startup. |
 
-For local embeddings, set `EMBEDDING_PROVIDER=sentence-transformers` and install the optional dependency with `uv sync --project apps/api --extra local-embeddings`. Local mode does not call the OpenAI embeddings API; it downloads and runs the selected model on the host. OpenAI remains the default and requires `OPENAI_API_KEY` when the embedding service is constructed. Provider, model, and vector dimensions must be stored with each embedding; changing provider/model requires a separate embedding set or re-index because vector spaces and dimensions differ.
+For local embeddings, set `EMBEDDING_PROVIDER=sentence-transformers`, configure `SENTENCE_TRANSFORMERS_DIMENSIONS` to match the selected model, and install the optional dependency with `uv sync --project apps/api --extra local-embeddings`. Local mode does not call the OpenAI embeddings API; it downloads and runs the selected model on the host. OpenAI remains the default and requires `OPENAI_API_KEY` when the embedding service is constructed. Each provider/model/dimension combination has separate durable state, so model changes can coexist during re-indexing.
 
 ## Architecture
 
@@ -239,6 +240,8 @@ The memory API stores exact user text in PostgreSQL. Apply schema migrations bef
 cd apps/api
 uv run alembic upgrade head
 ```
+
+The AURA-68 migration requires PostgreSQL with permission to run `CREATE EXTENSION` and an installable pgvector extension package. It enables `vector` with `IF NOT EXISTS`, migrates existing JSONB vectors, and does not remove the shared extension on downgrade. Downgrading the embedding schema is refused while embedding rows exist because the old single-strategy table cannot preserve multiple model identities and the canonical input snapshots are intentionally not stored. SQLite uses a JSON SQLAlchemy type only for unit tests; it does not validate or replace the PostgreSQL vector migration.
 
 Create an account and sign in through `/auth/register` and `/auth/login`. Passwords are stored as salted PBKDF2-SHA256 hashes. Sign-in returns a random opaque bearer token; only its SHA-256 hash is stored in PostgreSQL. Tokens expire after `ACCESS_TOKEN_TTL_SECONDS` (default `86400`); `POST /auth/logout` revokes the current token. Clients send the token in the `Authorization: Bearer <access-token>` header. No signing secret is needed because tokens are random and validated against the database.
 

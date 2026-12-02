@@ -46,7 +46,7 @@ def postgres_schema(monkeypatch):
         connection.execute(text(f'CREATE SCHEMA "{schema}"'))
 
     scoped_url = base_url.set(
-        query={**base_url.query, "options": f"-csearch_path={schema}"}
+        query={**base_url.query, "options": f"-csearch_path={schema},public"}
     )
     monkeypatch.setenv("DATABASE_URL", scoped_url.render_as_string(hide_password=False))
     try:
@@ -147,6 +147,71 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
     assert "generation_id" not in {
         column["name"]
         for column in inspector.get_columns("memory_enrichments", schema=schema)
+    }
+    engine.dispose()
+
+
+def test_postgres_memory_embedding_vector_migration(postgres_schema):
+    scoped_url, schema = postgres_schema
+    config = Config(str(API_ROOT / "alembic.ini"))
+    command.upgrade(config, "d73a49c1f208")
+    engine = create_engine(scoped_url)
+    now = datetime.now(UTC)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO memories "
+                "(id,title,content,category,is_favorite,user_id,created_at,updated_at) "
+                "VALUES ('embedding-memory','Vector','Preserve vector','work',false,"
+                "'user-1',:now,:now)"
+            ),
+            {"now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO memory_embeddings "
+                "(memory_id,status,input_version,source_fingerprint,source_canonical,"
+                "input_text,provider,model,requested_dimensions,indexed_source_fingerprint,"
+                "indexed_input_version,indexed_provider,indexed_model,dimensions,vector,"
+                "metadata_json,attempt_count,created_at,updated_at) VALUES "
+                "('embedding-memory','completed','memory-v1',:fingerprint,'{}','text',"
+                "'openai','text-embedding-3-small',3,:fingerprint,'memory-v1','openai',"
+                "'text-embedding-3-small',3,'[0.1,0.2,0.3]'::jsonb,'{}'::jsonb,1,:now,:now)"
+            ),
+            {"fingerprint": "a" * 64, "now": now},
+        )
+
+    command.upgrade(config, "head")
+    inspector = inspect(engine)
+    columns = {
+        item["name"]: item
+        for item in inspector.get_columns("memory_embeddings", schema=schema)
+    }
+    assert columns["vector"]["type"].__class__.__name__.lower() == "vector"
+    assert "input_text" not in columns
+    with engine.begin() as connection:
+        row = connection.execute(
+            text(
+                "SELECT status,provider,model,dimensions,vector::text "
+                "FROM memory_embeddings WHERE memory_id='embedding-memory'"
+            )
+        ).one()
+        assert row[:4] == ("completed", "openai", "text-embedding-3-small", 3)
+        assert row.vector.strip("[]").split(",") == ["0.1", "0.2", "0.3"]
+        assert (
+            connection.scalar(
+                text("SELECT extname FROM pg_extension WHERE extname='vector'")
+            )
+            == "vector"
+        )
+
+    with pytest.raises(
+        RuntimeError, match="Cannot downgrade memory embedding strategies"
+    ):
+        command.downgrade(config, "d73a49c1f208")
+    assert "vector" in {
+        row[0]
+        for row in engine.connect().execute(text("SELECT extname FROM pg_extension"))
     }
     engine.dispose()
 

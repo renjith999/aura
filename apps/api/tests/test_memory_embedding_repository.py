@@ -37,13 +37,15 @@ def test_create_claim_and_complete_embedding(tmp_path, monkeypatch):
         claim = repository.claim()
         assert claim is not None
         assert claim.provider == "openai"
-        assert claim.requested_dimensions == 3
+        assert claim.dimensions == 3
         assert "Title" in claim.input_text
 
         assert repository.complete(
             claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
         )
-        record = session.get(MemoryEmbedding, memory.id)
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
         assert record is not None
         assert record.status == "completed"
         assert record.vector == [0.1, 0.2, 0.3]
@@ -75,7 +77,9 @@ def test_stale_claim_cannot_replace_vector_after_title_change(tmp_path, monkeypa
         assert not repository.complete(
             claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
         )
-        record = session.get(MemoryEmbedding, memory.id)
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
         assert record is not None
         assert record.status == "pending"
         assert record.source_fingerprint != claim.source_fingerprint
@@ -119,9 +123,46 @@ def test_manual_summary_is_used_while_enrichment_is_pending(tmp_path, monkeypatc
         repository = MemoryEmbeddingRepository(session)
         repository.enqueue_for_memory(memory.id)
         session.commit()
-        record = session.get(MemoryEmbedding, memory.id)
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
         assert record is not None
-        assert "User summary" in record.input_text
+        assert "User summary" in repository.claim().input_text
+        assert not hasattr(record, "input_text")
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_embedding_strategies_coexist_for_one_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine, session = _make_session(tmp_path)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        assert repository.enqueue_for_memory(memory.id)
+        session.commit()
+        assert repository.complete(
+            repository.claim(), [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+
+        monkeypatch.setattr(
+            settings, "openai_embedding_model", "text-embedding-3-large"
+        )
+        assert repository.enqueue_for_memory(memory.id)
+        session.commit()
+        records = list(session.query(MemoryEmbedding).all())
+        assert len(records) == 2
+        assert {record.model for record in records} == {
+            "text-embedding-3-small",
+            "text-embedding-3-large",
+        }
+        previous = next(record for record in records if record.model.endswith("small"))
+        assert previous.vector == [0.1, 0.2, 0.3]
+        assert previous.status == "completed"
     finally:
         session.close()
         Base.metadata.drop_all(engine)

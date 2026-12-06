@@ -19,10 +19,13 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models.base import Base
 from app.models.memory import Memory
+from app.models.memory_embedding import MemoryEmbedding
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
+from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
 from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
 
 API_ROOT = Path(__file__).parents[1]
@@ -408,4 +411,60 @@ def test_postgres_concurrent_workers_claim_one_job(postgres_schema):
             == 1
         )
         assert session.get(MemoryEnrichment, memory_id).status == "processing"
+    engine.dispose()
+
+
+def test_postgres_concurrent_embedding_workers_claim_one_job(
+    postgres_schema, monkeypatch
+):
+    scoped_url, _schema = postgres_schema
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine = create_engine(scoped_url, pool_size=4, max_overflow=0)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        memory = Memory(
+            title="Atomic embedding claim",
+            content="Only one independent worker may claim this job.",
+            category="work",
+            is_favorite=False,
+            user_id="user-1",
+        )
+        session.add(memory)
+        session.flush()
+        memory_id = memory.id
+        repository = MemoryEmbeddingRepository(session)
+        assert repository.enqueue_for_memory(memory_id)
+        session.commit()
+
+    gate = Barrier(2)
+
+    def claim_job():
+        with Session(engine) as session:
+            gate.wait(timeout=5)
+            return MemoryEmbeddingRepository(session).claim()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda _index: claim_job(), range(2)))
+
+    assert sum(claim is not None for claim in claims) == 1
+    claim = next(claim for claim in claims if claim is not None)
+    assert claim.memory_id == memory_id
+    with Session(engine) as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None
+        assert record.status == "processing"
+        assert record.claim_token == claim.claim_token
+        assert record.attempt_count == 1
+        assert (
+            session.get(Memory, memory_id).content
+            == "Only one independent worker may claim this job."
+        )
     engine.dispose()

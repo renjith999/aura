@@ -19,7 +19,9 @@ from app.models.memory_embedding import MemoryEmbedding
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
+from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
 from app.schemas.memory_enrichment import MemoryEnrichmentV1
+from app.services.embedding_input import build_embedding_input
 from app.services.memory_enrichment_service import MemoryEnrichmentService
 
 
@@ -447,6 +449,22 @@ def test_memory_crud_enqueues_embedding_without_calling_provider(
         )
         assert record is not None and record.status == "pending"
         assert record.source_fingerprint != initial_fingerprint
+        title_fingerprint = record.source_fingerprint
+
+    content_updated = client.patch(
+        f"/memories/{memory_id}",
+        json={"content": "Updated original memory content."},
+    )
+    assert content_updated.status_code == 200
+    assert content_updated.json()["content"] == "Updated original memory content."
+    with client.app.state.test_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", settings.openai_embedding_model,
+             settings.openai_embedding_dimensions),
+        )
+        assert record is not None and record.status == "pending"
+        assert record.source_fingerprint != title_fingerprint
     assert provider_calls == []
 
 
@@ -670,6 +688,207 @@ def test_manual_enrichment_correction_can_clear_and_reset_overrides(memory_clien
     assert reset.json()["summary"] == "Test memory summary"
     assert reset.json()["tags"] == ["test-memory"]
     assert reset.json()["manual_fields"] == []
+
+
+def test_adding_manual_summary_requeues_completed_embedding_with_new_fingerprint(
+    memory_client,
+    monkeypatch,
+):
+    client, _ = memory_client
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    memory_id = create_memory(client).json()["id"]
+
+    with client.app.state.test_session_factory() as session:
+        repository = MemoryEmbeddingRepository(session)
+        claim = repository.claim()
+        assert claim is not None
+        assert repository.complete(
+            claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+        completed = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert completed is not None
+        prior_fingerprint = completed.indexed_source_fingerprint
+        assert completed.status == "completed"
+
+    response = client.patch(
+        f"/memories/{memory_id}/enrichment",
+        json={"summary": "A newly authored summary."},
+    )
+    assert response.status_code == 200
+
+    with client.app.state.test_session_factory() as session:
+        memory = session.get(Memory, memory_id)
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert memory is not None and record is not None
+        expected_fingerprint = build_embedding_input(
+            memory.title, memory.content, "A newly authored summary."
+        ).source_fingerprint
+        assert record.source_fingerprint == expected_fingerprint
+        assert record.status == "pending"
+        assert record.indexed_source_fingerprint == prior_fingerprint
+        assert record.vector == [0.1, 0.2, 0.3]
+
+
+def test_clearing_manual_summary_requeues_completed_embedding_with_fallback_fingerprint(
+    memory_client,
+    monkeypatch,
+):
+    client, _ = memory_client
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    memory_id = create_memory(client).json()["id"]
+    corrected = client.patch(
+        f"/memories/{memory_id}/enrichment",
+        json={"summary": "A manually authored summary."},
+    )
+    assert corrected.status_code == 200
+
+    # Synchronize once from the persisted effective source so this test starts
+    # with a completed vector for the manual summary despite the regression.
+    with client.app.state.test_session_factory() as session:
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory_id)
+        session.commit()
+        claim = repository.claim()
+        assert claim is not None
+        assert "A manually authored summary." in claim.input_text
+        assert repository.complete(
+            claim, [0.3, 0.2, 0.1], "openai", "text-embedding-3-small", 3
+        )
+        completed = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert completed is not None
+        prior_fingerprint = completed.indexed_source_fingerprint
+
+    response = client.patch(
+        f"/memories/{memory_id}/enrichment",
+        json={"clear_overrides": ["summary"]},
+    )
+    assert response.status_code == 200
+
+    with client.app.state.test_session_factory() as session:
+        memory = session.get(Memory, memory_id)
+        enrichment = session.get(MemoryEnrichment, memory_id)
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert memory is not None and enrichment is not None and record is not None
+        expected_fingerprint = build_embedding_input(
+            memory.title,
+            memory.content,
+            enrichment.summary if enrichment.status == "completed" else None,
+        ).source_fingerprint
+        assert record.source_fingerprint == expected_fingerprint
+        assert record.status == "pending"
+        assert record.source_fingerprint != prior_fingerprint
+        assert record.indexed_source_fingerprint == prior_fingerprint
+        assert record.vector == [0.3, 0.2, 0.1]
+
+
+def test_manual_summary_change_requeues_completed_embedding(memory_client, monkeypatch):
+    client, _ = memory_client
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    memory_id = create_memory(client).json()["id"]
+    first = client.patch(
+        f"/memories/{memory_id}/enrichment",
+        json={"summary": "First manual summary."},
+    )
+    assert first.status_code == 200
+
+    with client.app.state.test_session_factory() as session:
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory_id)
+        session.commit()
+        claim = repository.claim()
+        assert claim is not None
+        assert repository.complete(
+            claim, [0.4, 0.5, 0.6], "openai", "text-embedding-3-small", 3
+        )
+        completed = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert completed is not None
+        prior_fingerprint = completed.indexed_source_fingerprint
+
+    changed = client.patch(
+        f"/memories/{memory_id}/enrichment",
+        json={"summary": "Updated manual summary."},
+    )
+    assert changed.status_code == 200
+
+    with client.app.state.test_session_factory() as session:
+        memory = session.get(Memory, memory_id)
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert memory is not None and record is not None
+        assert record.status == "pending"
+        assert record.source_fingerprint == build_embedding_input(
+            memory.title, memory.content, "Updated manual summary."
+        ).source_fingerprint
+        assert record.source_fingerprint != prior_fingerprint
+        assert record.indexed_source_fingerprint == prior_fingerprint
+        assert record.vector == [0.4, 0.5, 0.6]
+
+
+def test_metadata_only_enrichment_correction_updates_metadata_without_reembedding(
+    memory_client,
+    monkeypatch,
+):
+    client, _ = memory_client
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    memory_id = create_memory(client).json()["id"]
+
+    with client.app.state.test_session_factory() as session:
+        repository = MemoryEmbeddingRepository(session)
+        claim = repository.claim()
+        assert claim is not None
+        assert repository.complete(
+            claim, [0.2, 0.3, 0.4], "openai", "text-embedding-3-small", 3
+        )
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None
+        prior_fingerprint = record.source_fingerprint
+
+    response = client.patch(
+        f"/memories/{memory_id}/enrichment",
+        json={"tags": ["corrected", "metadata"]},
+    )
+    assert response.status_code == 200
+
+    with client.app.state.test_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None
+        assert record.status == "completed"
+        assert record.source_fingerprint == prior_fingerprint
+        assert record.indexed_source_fingerprint == prior_fingerprint
+        assert record.vector == [0.2, 0.3, 0.4]
+        assert record.desired_metadata_json["tags"] == ["corrected", "metadata"]
+        assert record.indexed_metadata_json["tags"] == ["corrected", "metadata"]
 
 
 def test_manual_enrichment_override_survives_content_reenrichment(memory_client):

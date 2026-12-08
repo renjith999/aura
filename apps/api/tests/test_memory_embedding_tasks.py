@@ -277,6 +277,77 @@ async def test_source_change_during_provider_call_discards_stale_worker_result(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change_kind", ["manual_summary", "enrichment_summary"])
+async def test_summary_change_during_provider_call_discards_stale_result(
+    embedding_task_session_factory,
+    monkeypatch,
+    change_kind,
+):
+    memory_id = create_embedding_job(
+        embedding_task_session_factory,
+        enrichment_status="pending",
+        enrichment_summary="Pending enrichment summary",
+    )
+    close_calls = []
+    effective_summaries = []
+
+    class ChangingSummaryEmbeddingService:
+        async def embed(self, _text):
+            with embedding_task_session_factory() as session:
+                if change_kind == "manual_summary":
+                    session.add(
+                        MemoryEnrichmentOverride(
+                            memory_id=memory_id,
+                            overrides={"summary": "Manual summary during request"},
+                        )
+                    )
+                    session.flush()
+                    effective_summary = "Manual summary during request"
+                else:
+                    enrichment = session.get(MemoryEnrichment, memory_id)
+                    assert enrichment is not None
+                    enrichment.status = "completed"
+                    enrichment.summary = "Completed summary during request"
+                    effective_summary = "Completed summary during request"
+                effective_summaries.append(effective_summary)
+
+                assert MemoryEmbeddingRepository(session).enqueue_for_memory(
+                    memory_id
+                )
+                session.commit()
+
+            return EmbeddingResult(
+                vector=[0.1, 0.2, 0.3],
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+            )
+
+        async def aclose(self):
+            close_calls.append(True)
+
+    monkeypatch.setattr(tasks, "EmbeddingService", ChangingSummaryEmbeddingService)
+    assert await tasks.process_memory_embedding()
+
+    expected = build_embedding_input(
+        "Worker test title",
+        "Original memory content stays unchanged.",
+        effective_summaries[0],
+    )
+    assert close_calls == [True]
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None
+        assert record.status == "pending"
+        assert record.source_fingerprint == expected.source_fingerprint
+        assert record.indexed_source_fingerprint is None
+        assert record.vector is None
+
+
+@pytest.mark.asyncio
 async def test_cancellation_closes_client_and_expired_lease_is_reclaimed(
     embedding_task_session_factory,
     monkeypatch,

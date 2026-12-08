@@ -1,3 +1,4 @@
+import hashlib
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -15,6 +16,8 @@ from app.repositories.memory_embedding_repository import (
     MAX_ATTEMPTS,
     MemoryEmbeddingRepository,
 )
+from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
+from app.schemas.memory_enrichment import MemoryEnrichmentV1
 from app.services.embedding_input import build_embedding_input
 
 
@@ -218,6 +221,140 @@ def test_ai_summary_is_only_used_after_completed_enrichment(
             "Summary:\nGenerated AI summary" in claim.input_text
         ) is expected_summary
         assert memory.content == "Content"
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_enrichment_completion_with_manual_summary_does_not_reembed(
+    tmp_path, monkeypatch
+):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    try:
+        memory = _memory(session)
+        _add_enrichment(session, memory, "pending", "Pending AI summary")
+        enrichment = session.get(MemoryEnrichment, memory.id)
+        assert enrichment is not None
+        enrichment.source_content_hash = hashlib.sha256(
+            memory.content.encode("utf-8")
+        ).hexdigest()
+        session.add(
+            MemoryEnrichmentOverride(
+                memory_id=memory.id,
+                overrides={"summary": "Effective manual summary"},
+            )
+        )
+        session.commit()
+
+        repository = MemoryEmbeddingRepository(session)
+        assert repository.enqueue_for_memory(memory.id)
+        session.commit()
+        claim = repository.claim()
+        assert claim is not None
+        assert "Effective manual summary" in claim.input_text
+        assert repository.complete(
+            claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+
+        record = session.get(
+            MemoryEmbedding,
+            (memory.id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None
+        prior_fingerprint = record.source_fingerprint
+        enrichment_repository = MemoryEnrichmentRepository(session)
+        enrichment_claim = enrichment_repository.claim(memory_id=memory.id)
+        assert enrichment_claim is not None
+        assert enrichment_repository.complete(
+            enrichment_claim,
+            MemoryEnrichmentV1(
+                summary="New AI summary remains overridden",
+                category=None,
+                memory_type=None,
+                tags=[],
+                entities=[],
+                importance=None,
+            ),
+            schema_version="1",
+            prompt_version="1",
+            model="test",
+        )
+
+        session.refresh(record)
+        assert record.status == "completed"
+        assert record.source_fingerprint == prior_fingerprint
+        assert record.indexed_source_fingerprint == prior_fingerprint
+        assert record.vector == [0.1, 0.2, 0.3]
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_enrichment_completion_with_new_effective_summary_requeues_embedding(
+    tmp_path, monkeypatch
+):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    try:
+        memory = _memory(session)
+        _add_enrichment(session, memory, "pending", "Pending AI summary")
+        enrichment = session.get(MemoryEnrichment, memory.id)
+        assert enrichment is not None
+        enrichment.source_content_hash = hashlib.sha256(
+            memory.content.encode("utf-8")
+        ).hexdigest()
+        session.commit()
+
+        embedding_repository = MemoryEmbeddingRepository(session)
+        assert embedding_repository.enqueue_for_memory(memory.id)
+        session.commit()
+        embedding_claim = embedding_repository.claim()
+        assert embedding_claim is not None
+        assert "Summary:" not in embedding_claim.input_text
+        assert embedding_repository.complete(
+            embedding_claim,
+            [0.1, 0.2, 0.3],
+            "openai",
+            "text-embedding-3-small",
+            3,
+        )
+        record = session.get(
+            MemoryEmbedding,
+            (memory.id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None
+        old_fingerprint = record.indexed_source_fingerprint
+
+        enrichment_repository = MemoryEnrichmentRepository(session)
+        enrichment_claim = enrichment_repository.claim(memory_id=memory.id)
+        assert enrichment_claim is not None
+        assert enrichment_repository.complete(
+            enrichment_claim,
+            MemoryEnrichmentV1(
+                summary="New effective AI summary",
+                category=None,
+                memory_type=None,
+                tags=[],
+                entities=[],
+                importance=None,
+            ),
+            schema_version="1",
+            prompt_version="1",
+            model="test",
+        )
+
+        session.refresh(record)
+        expected = build_embedding_input(
+            memory.title, memory.content, "New effective AI summary"
+        )
+        assert record.status == "pending"
+        assert record.source_fingerprint == expected.source_fingerprint
+        assert record.source_fingerprint != old_fingerprint
+        assert record.indexed_source_fingerprint == old_fingerprint
+        assert record.vector == [0.1, 0.2, 0.3]
     finally:
         session.close()
         Base.metadata.drop_all(engine)

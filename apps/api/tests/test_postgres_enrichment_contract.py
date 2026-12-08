@@ -14,7 +14,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, delete, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -327,8 +327,10 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
                 text(
                     "INSERT INTO memory_embeddings "
                     "(memory_id,provider,model,dimensions,status,input_version,"
-                    "source_fingerprint,vector,desired_metadata_json,created_at,updated_at) "
-                    "VALUES ('embedding-memory','test-provider','test-model',3,'pending',"
+                    "source_fingerprint,vector,desired_metadata_json,created_at,"
+                    "updated_at) "
+                    "VALUES ('embedding-memory','test-provider','test-model',3,"
+                    "'pending',"
                     "'memory-v1',:fingerprint,'[0.1,0.2]'::vector,'{}'::jsonb,:now,:now)"
                 ),
                 {"fingerprint": "c" * 64, "now": now},
@@ -342,7 +344,8 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
                     "INSERT INTO memory_embeddings "
                     "(memory_id,provider,model,dimensions,status,input_version,"
                     "source_fingerprint,desired_metadata_json,created_at,updated_at) "
-                    "VALUES ('embedding-memory','fingerprint-test','test-model',3,'pending',"
+                    "VALUES ('embedding-memory','fingerprint-test','test-model',3,"
+                    "'pending',"
                     "'memory-v1',:fingerprint,'{}'::jsonb,:now,:now)"
                 ),
                 {"fingerprint": "d" * 63, "now": now},
@@ -467,4 +470,47 @@ def test_postgres_concurrent_embedding_workers_claim_one_job(
             session.get(Memory, memory_id).content
             == "Only one independent worker may claim this job."
         )
+    engine.dispose()
+
+
+def test_postgres_memory_delete_cascades_embedding_strategies(
+    postgres_schema, monkeypatch
+):
+    scoped_url, _schema = postgres_schema
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine = create_engine(scoped_url)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    Base.metadata.create_all(engine)
+
+    with Session(engine) as session:
+        memory = Memory(
+            title="Cascade embedding",
+            content="Embedding rows must follow memory deletion.",
+            category="work",
+            is_favorite=False,
+            user_id="user-1",
+        )
+        session.add(memory)
+        session.flush()
+        memory_id = memory.id
+        assert MemoryEmbeddingRepository(session).enqueue_for_memory(memory_id)
+        session.commit()
+
+        count_before = session.scalar(
+            text("SELECT count(*) FROM memory_embeddings WHERE memory_id=:memory_id"),
+            {"memory_id": memory_id},
+        )
+        assert count_before == 1
+        session.execute(delete(Memory).where(Memory.id == memory_id))
+        session.commit()
+
+        count_after = session.scalar(
+            text("SELECT count(*) FROM memory_embeddings WHERE memory_id=:memory_id"),
+            {"memory_id": memory_id},
+        )
+        assert count_after == 0
+
     engine.dispose()

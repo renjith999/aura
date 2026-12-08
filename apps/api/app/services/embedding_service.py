@@ -57,6 +57,7 @@ class EmbeddingService:
     def __init__(self, client: AsyncOpenAI | None = None) -> None:
         self.provider = settings.embedding_provider
         self._client: Any = client
+        self._owns_client = client is None
         self._local_model: Any | None = None
 
         if self.provider == "openai" and self._client is None:
@@ -70,6 +71,11 @@ class EmbeddingService:
                 timeout=40.0,
                 max_retries=0,
             )
+
+    async def aclose(self) -> None:
+        """Close the async provider client when this service created it."""
+        if self._owns_client and self._client is not None:
+            await self._client.close()
 
     async def embed(self, text: str) -> EmbeddingResult:
         if not text or not text.strip():

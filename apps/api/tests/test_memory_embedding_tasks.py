@@ -1,0 +1,324 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import settings
+from app.models.base import Base
+from app.models.memory import Memory
+from app.models.memory_embedding import MemoryEmbedding
+from app.models.memory_enrichment import MemoryEnrichment
+from app.models.memory_enrichment_override import MemoryEnrichmentOverride
+from app.repositories.memory_embedding_repository import (
+    MemoryEmbeddingRepository,
+)
+from app.services import memory_embedding_tasks as tasks
+from app.services.embedding_input import build_embedding_input
+from app.services.embedding_service import EmbeddingProviderError, EmbeddingResult
+
+
+@pytest.fixture
+def embedding_task_session_factory(tmp_path, monkeypatch):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'memory-embedding-tasks.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    monkeypatch.setattr(tasks, "SessionLocal", session_factory)
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    try:
+        yield session_factory
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def create_embedding_job(
+    session_factory,
+    *,
+    enrichment_status=None,
+    enrichment_summary=None,
+    manual_summary=None,
+):
+    with session_factory() as session:
+        memory = Memory(
+            title="Worker test title",
+            content="Original memory content stays unchanged.",
+            category="work",
+            is_favorite=False,
+            user_id="user-1",
+        )
+        session.add(memory)
+        session.flush()
+        memory_id = memory.id
+
+        if enrichment_status is not None:
+            session.add(
+                MemoryEnrichment(
+                    memory_id=memory_id,
+                    summary=enrichment_summary,
+                    category=None,
+                    memory_type=None,
+                    tags=[],
+                    entities=[],
+                    importance=None,
+                    schema_version="1",
+                    prompt_version="1",
+                    model="test",
+                    source_content_hash="a" * 64,
+                    status=enrichment_status,
+                )
+            )
+        if manual_summary is not None:
+            session.add(
+                MemoryEnrichmentOverride(
+                    memory_id=memory_id,
+                    overrides={"summary": manual_summary},
+                )
+            )
+
+        session.flush()
+        assert MemoryEmbeddingRepository(session).enqueue_for_memory(memory_id)
+        session.commit()
+        return memory_id
+
+
+def install_embedding_service(monkeypatch, *, failure=None, close_failure=None):
+    captured = {"inputs": [], "close_calls": 0}
+
+    class FakeEmbeddingService:
+        async def embed(self, text):
+            captured["inputs"].append(text)
+            if failure is not None:
+                raise failure
+            return EmbeddingResult(
+                vector=[0.1, 0.2, 0.3],
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+            )
+
+        async def aclose(self):
+            captured["close_calls"] += 1
+            if close_failure is not None:
+                raise close_failure
+
+    monkeypatch.setattr(tasks, "EmbeddingService", FakeEmbeddingService)
+    return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enrichment_status", "ai_summary", "manual_summary", "expected_summary"),
+    [
+        (None, None, None, None),
+        ("pending", "AI pending summary", None, None),
+        ("failed", "AI failed summary", None, None),
+        ("completed", "AI completed summary", None, "AI completed summary"),
+        ("pending", "AI pending summary", "Manual summary", "Manual summary"),
+        ("completed", "AI completed summary", "Manual summary", "Manual summary"),
+        ("failed", "AI failed summary", "Manual summary", "Manual summary"),
+    ],
+)
+async def test_worker_uses_effective_enrichment_fallback_and_persists_result(
+    embedding_task_session_factory,
+    monkeypatch,
+    enrichment_status,
+    ai_summary,
+    manual_summary,
+    expected_summary,
+):
+    memory_id = create_embedding_job(
+        embedding_task_session_factory,
+        enrichment_status=enrichment_status,
+        enrichment_summary=ai_summary,
+        manual_summary=manual_summary,
+    )
+    captured = install_embedding_service(monkeypatch)
+
+    assert await tasks.process_memory_embedding()
+
+    expected_input = build_embedding_input(
+        "Worker test title",
+        "Original memory content stays unchanged.",
+        expected_summary,
+    )
+    assert captured["inputs"] == [expected_input.text]
+    assert captured["close_calls"] == 1
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        memory = session.get(Memory, memory_id)
+        assert record is not None and record.status == "completed"
+        assert record.vector == [0.1, 0.2, 0.3]
+        assert record.indexed_source_fingerprint == expected_input.source_fingerprint
+        assert memory is not None
+        assert memory.content == "Original memory content stays unchanged."
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_is_persisted_without_changing_memory_or_masking_error(
+    embedding_task_session_factory,
+    monkeypatch,
+):
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    captured = install_embedding_service(
+        monkeypatch,
+        failure=EmbeddingProviderError("provider unavailable", retryable=True),
+        close_failure=RuntimeError("client close failed"),
+    )
+
+    assert await tasks.process_memory_embedding()
+
+    assert captured["close_calls"] == 1
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        memory = session.get(Memory, memory_id)
+        assert record is not None and record.status == "failed"
+        assert record.last_error == "EmbeddingProviderError"
+        assert record.next_retry_at is not None
+        assert memory is not None
+        assert memory.content == "Original memory content stays unchanged."
+
+
+@pytest.mark.asyncio
+async def test_retry_job_survives_worker_invocations_and_uses_persisted_schedule(
+    embedding_task_session_factory,
+    monkeypatch,
+):
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    captured = install_embedding_service(
+        monkeypatch,
+        failure=EmbeddingProviderError("temporary provider error", retryable=True),
+    )
+
+    assert await tasks.process_memory_embedding()
+    assert captured["close_calls"] == 1
+    assert not await tasks.process_memory_embedding()
+    assert len(captured["inputs"]) == 1
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None and record.status == "failed"
+        assert record.next_retry_at is not None
+        record.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.commit()
+
+    captured = install_embedding_service(monkeypatch)
+    assert await tasks.process_memory_embedding()
+    assert captured["close_calls"] == 1
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None and record.status == "completed"
+        assert record.attempt_count == 2
+
+
+@pytest.mark.asyncio
+async def test_source_change_during_provider_call_discards_stale_worker_result(
+    embedding_task_session_factory,
+    monkeypatch,
+):
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    captured = {"close_calls": 0}
+
+    class ChangingSourceEmbeddingService:
+        async def embed(self, _text):
+            with embedding_task_session_factory() as session:
+                memory = session.get(Memory, memory_id)
+                assert memory is not None
+                memory.title = "Changed during provider call"
+                session.commit()
+            return EmbeddingResult(
+                vector=[0.1, 0.2, 0.3],
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+            )
+
+        async def aclose(self):
+            captured["close_calls"] += 1
+
+    monkeypatch.setattr(tasks, "EmbeddingService", ChangingSourceEmbeddingService)
+    assert await tasks.process_memory_embedding()
+
+    assert captured["close_calls"] == 1
+    expected_input = build_embedding_input(
+        "Changed during provider call",
+        "Original memory content stays unchanged.",
+        None,
+    )
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None and record.status == "pending"
+        assert record.source_fingerprint == expected_input.source_fingerprint
+        assert record.vector is None
+
+
+@pytest.mark.asyncio
+async def test_cancellation_closes_client_and_expired_lease_is_reclaimed(
+    embedding_task_session_factory,
+    monkeypatch,
+):
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BlockingEmbeddingService:
+        async def embed(self, _text):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.set()
+            raise RuntimeError("client close failed")
+
+    monkeypatch.setattr(tasks, "EmbeddingService", BlockingEmbeddingService)
+    processing = asyncio.create_task(tasks.process_memory_embedding())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    processing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await processing
+
+    assert closed.is_set()
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None and record.status == "processing"
+        assert record.lease_expires_at is not None
+        record.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        session.commit()
+
+    captured = install_embedding_service(monkeypatch)
+    assert await tasks.process_memory_embedding()
+    assert captured["close_calls"] == 1
+    with embedding_task_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        assert record is not None and record.status == "completed"
+        assert record.attempt_count == 2

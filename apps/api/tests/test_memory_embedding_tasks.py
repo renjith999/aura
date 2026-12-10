@@ -311,9 +311,7 @@ async def test_summary_change_during_provider_call_discards_stale_result(
                     effective_summary = "Completed summary during request"
                 effective_summaries.append(effective_summary)
 
-                assert MemoryEmbeddingRepository(session).enqueue_for_memory(
-                    memory_id
-                )
+                assert MemoryEmbeddingRepository(session).enqueue_for_memory(memory_id)
                 session.commit()
 
             return EmbeddingResult(
@@ -393,3 +391,75 @@ async def test_cancellation_closes_client_and_expired_lease_is_reclaimed(
         )
         assert record is not None and record.status == "completed"
         assert record.attempt_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 2])
+async def test_worker_respects_configured_concurrency(
+    embedding_task_session_factory,
+    monkeypatch,
+    concurrency,
+):
+    monkeypatch.setattr(settings, "embedding_worker_concurrency", concurrency)
+    monkeypatch.setattr(tasks, "POLL_INTERVAL_SECONDS", 0.01)
+    active = 0
+    peak_active = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_process():
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        if active == concurrency:
+            started.set()
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+        return False
+
+    monkeypatch.setattr(tasks, "process_memory_embedding", blocking_process)
+    worker = asyncio.create_task(tasks.run_memory_embedding_worker())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert peak_active == concurrency
+    finally:
+        release.set()
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    assert active == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_slot_failure_does_not_cancel_sibling(
+    embedding_task_session_factory,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "embedding_worker_concurrency", 2)
+    monkeypatch.setattr(tasks, "POLL_INTERVAL_SECONDS", 0.01)
+    calls = 0
+    sibling_started = asyncio.Event()
+    release_sibling = asyncio.Event()
+
+    async def process_with_one_failure():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("isolated worker-slot failure")
+        sibling_started.set()
+        await release_sibling.wait()
+        return False
+
+    monkeypatch.setattr(tasks, "process_memory_embedding", process_with_one_failure)
+    worker = asyncio.create_task(tasks.run_memory_embedding_worker())
+    try:
+        await asyncio.wait_for(sibling_started.wait(), timeout=2)
+        assert not worker.done()
+    finally:
+        release_sibling.set()
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker

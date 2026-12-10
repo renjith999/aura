@@ -1,6 +1,7 @@
 import asyncio
 import logging
 
+from app.core.config import settings
 from app.core.database import SessionLocal
 from app.repositories.memory_embedding_repository import (
     EmbeddingClaim,
@@ -75,9 +76,37 @@ async def run_memory_embedding_worker() -> None:
                     repository.synchronize_all()
                     synchronized = True
                 repository.fail_expired_final_attempts()
+            break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Memory embedding worker startup failed.")
+
+    async with asyncio.TaskGroup() as task_group:
+        task_group.create_task(_maintain_expired_attempts())
+        for _ in range(settings.embedding_worker_concurrency):
+            task_group.create_task(_process_embedding_loop())
+
+
+async def _process_embedding_loop() -> None:
+    while True:
+        try:
             if await process_memory_embedding():
                 continue
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Memory embedding worker iteration failed.")
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+
+async def _maintain_expired_attempts() -> None:
+    while True:
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        try:
+            with SessionLocal() as session:
+                MemoryEmbeddingRepository(session).fail_expired_final_attempts()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Memory embedding lease maintenance failed.")

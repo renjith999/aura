@@ -44,6 +44,15 @@ class EmbeddingSource:
     dimensions: int
 
 
+@dataclass(frozen=True)
+class EmbeddingBackfillState:
+    source_matches: bool
+    vector_is_current: bool
+    metadata_is_current: bool
+    status: str | None
+    terminal_failure: bool
+
+
 def _embedding_identity() -> tuple[str, str, int]:
     if settings.embedding_provider == "openai":
         return (
@@ -108,6 +117,84 @@ class MemoryEmbeddingRepository:
             MemoryEmbedding,
             (memory_id, current.provider, current.model, current.dimensions),
         )
+
+    def backfill_state(self, memory_id: str) -> EmbeddingBackfillState | None:
+        """Inspect the configured embedding strategy without mutating state."""
+        current = _load_source(self.session, memory_id)
+        if current is None:
+            return None
+        record = self._record(memory_id, current)
+        if record is None:
+            return EmbeddingBackfillState(
+                source_matches=False,
+                vector_is_current=False,
+                metadata_is_current=False,
+                status=None,
+                terminal_failure=False,
+            )
+
+        source_matches = (
+            record.input_version == EMBEDDING_INPUT_VERSION
+            and record.source_fingerprint == current.source.source_fingerprint
+        )
+        vector_is_current = (
+            record.vector is not None
+            and source_matches
+            and record.indexed_source_fingerprint == current.source.source_fingerprint
+            and record.indexed_input_version == EMBEDDING_INPUT_VERSION
+            and record.indexed_provider == current.provider
+            and record.indexed_model == current.model
+        )
+        metadata_is_current = record.desired_metadata_json == current.metadata and (
+            not vector_is_current or record.indexed_metadata_json == current.metadata
+        )
+        return EmbeddingBackfillState(
+            source_matches=source_matches,
+            vector_is_current=vector_is_current,
+            metadata_is_current=metadata_is_current,
+            status=record.status,
+            terminal_failure=(
+                record.status == "failed" and record.next_retry_at is None
+            ),
+        )
+
+    def retry_terminal_failure(
+        self,
+        memory_id: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """Explicitly requeue a terminal failure for the configured strategy."""
+        now = now or datetime.now(UTC)
+        current = _load_source(self.session, memory_id)
+        if current is None:
+            return False
+        record = self.session.scalar(
+            select(MemoryEmbedding)
+            .where(
+                MemoryEmbedding.memory_id == memory_id,
+                MemoryEmbedding.provider == current.provider,
+                MemoryEmbedding.model == current.model,
+                MemoryEmbedding.dimensions == current.dimensions,
+            )
+            .with_for_update()
+        )
+        if (
+            record is None
+            or record.status != "failed"
+            or record.next_retry_at is not None
+        ):
+            return False
+
+        self.enqueue_for_memory(memory_id, now)
+        if record.status == "failed":
+            record.status = "pending"
+            record.attempt_count = 0
+            record.last_error = None
+            record.next_retry_at = None
+            record.lease_expires_at = None
+            record.claim_token = None
+            record.updated_at = now
+        return record.status == "pending"
 
     def synchronize_all(self, now: datetime | None = None) -> int:
         now = now or datetime.now(UTC)

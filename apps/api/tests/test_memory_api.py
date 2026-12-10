@@ -430,8 +430,12 @@ def test_memory_crud_enqueues_embedding_without_calling_provider(
     with client.app.state.test_session_factory() as session:
         record = session.get(
             MemoryEmbedding,
-            (memory_id, "openai", settings.openai_embedding_model,
-             settings.openai_embedding_dimensions),
+            (
+                memory_id,
+                "openai",
+                settings.openai_embedding_model,
+                settings.openai_embedding_dimensions,
+            ),
         )
         assert record is not None and record.status == "pending"
         initial_fingerprint = record.source_fingerprint
@@ -444,8 +448,12 @@ def test_memory_crud_enqueues_embedding_without_calling_provider(
     with client.app.state.test_session_factory() as session:
         record = session.get(
             MemoryEmbedding,
-            (memory_id, "openai", settings.openai_embedding_model,
-             settings.openai_embedding_dimensions),
+            (
+                memory_id,
+                "openai",
+                settings.openai_embedding_model,
+                settings.openai_embedding_dimensions,
+            ),
         )
         assert record is not None and record.status == "pending"
         assert record.source_fingerprint != initial_fingerprint
@@ -460,8 +468,12 @@ def test_memory_crud_enqueues_embedding_without_calling_provider(
     with client.app.state.test_session_factory() as session:
         record = session.get(
             MemoryEmbedding,
-            (memory_id, "openai", settings.openai_embedding_model,
-             settings.openai_embedding_dimensions),
+            (
+                memory_id,
+                "openai",
+                settings.openai_embedding_model,
+                settings.openai_embedding_dimensions,
+            ),
         )
         assert record is not None and record.status == "pending"
         assert record.source_fingerprint != title_fingerprint
@@ -839,9 +851,12 @@ def test_manual_summary_change_requeues_completed_embedding(memory_client, monke
         )
         assert memory is not None and record is not None
         assert record.status == "pending"
-        assert record.source_fingerprint == build_embedding_input(
-            memory.title, memory.content, "Updated manual summary."
-        ).source_fingerprint
+        assert (
+            record.source_fingerprint
+            == build_embedding_input(
+                memory.title, memory.content, "Updated manual summary."
+            ).source_fingerprint
+        )
         assert record.source_fingerprint != prior_fingerprint
         assert record.indexed_source_fingerprint == prior_fingerprint
         assert record.vector == [0.4, 0.5, 0.6]
@@ -1017,3 +1032,156 @@ def test_list_rejects_invalid_pagination(memory_client, query):
     response = client.get(f"/memories?{query}")
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"query": "   "},
+        {"query": "x" * 2001},
+        {"query": "valid", "limit": 0},
+        {"query": "valid", "limit": 101},
+        {"query": "valid", "limit": 1.5},
+        {"query": "valid", "category": "invalid"},
+        {"query": "valid", "min_importance": 0},
+        {"query": "valid", "min_importance": True},
+        {"query": "valid", "user_id": "attacker"},
+        {"query": "valid", "tags": ["   "]},
+        {"query": "valid", "entities": ["  "]},
+    ],
+)
+def test_semantic_search_rejects_invalid_requests(memory_client, payload):
+    client, _ = memory_client
+    response = client.post("/memories/search", json=payload)
+    assert response.status_code == 422
+    assert response.json()["code"] == "validation_error"
+
+
+def test_semantic_search_passes_validated_filters_and_returns_whitelisted_metadata(
+    memory_client, monkeypatch
+):
+    client, _ = memory_client
+    observed = {}
+    memory = SimpleNamespace(
+        id="memory-1",
+        title="Project note",
+        content="Original memory content",
+    )
+
+    class SearchService:
+        async def search(self, query, **kwargs):
+            observed.update(query=query, **kwargs)
+            return [
+                SimpleNamespace(
+                    memory=memory,
+                    similarity=0.875,
+                    indexed_metadata={
+                        "memory_category": "project",
+                        "category": "technology",
+                        "memory_type": "decision",
+                        "tags": ["postgresql"],
+                        "entities": [
+                            {"name": "PostgreSQL", "entity_type": "technology"}
+                        ],
+                        "importance": 4,
+                        "is_favorite": True,
+                        "user_id": "must-not-leak",
+                        "source_fingerprint": "must-not-leak",
+                    },
+                )
+            ]
+
+    monkeypatch.setattr(
+        "app.api.routes.memories.MemorySimilarityService", SearchService
+    )
+    response = client.post(
+        "/memories/search",
+        json={
+            "query": "  database notes  ",
+            "limit": 7,
+            "category": "work",
+            "tags": ["PostgreSQL", "DATABASE"],
+            "entities": [" PostgreSQL "],
+            "min_importance": 3,
+        },
+    )
+
+    assert response.status_code == 200
+    assert observed == {
+        "query": "  database notes  ",
+        "user_id": "user-1",
+        "top_k": 7,
+        "category": "work",
+        "tags": ["postgresql", "database"],
+        "entities": ["PostgreSQL"],
+        "min_importance": 3,
+    }
+    assert response.json() == [
+        {
+            "id": "memory-1",
+            "title": "Project note",
+            "content": "Original memory content",
+            "metadata": {
+                "memory_category": "project",
+                "category": "technology",
+                "memory_type": "decision",
+                "tags": ["postgresql"],
+                "entities": [{"name": "PostgreSQL", "entity_type": "technology"}],
+                "importance": 4,
+                "is_favorite": True,
+            },
+            "similarity": 0.875,
+        }
+    ]
+
+
+def test_semantic_search_returns_empty_array_when_no_matches(
+    memory_client, monkeypatch
+):
+    client, _ = memory_client
+
+    class SearchService:
+        async def search(self, *_args, **_kwargs):
+            return []
+
+    monkeypatch.setattr(
+        "app.api.routes.memories.MemorySimilarityService", SearchService
+    )
+    response = client.post("/memories/search", json={"query": "no match"})
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status", "expected_code"),
+    [
+        ("provider", 502, "upstream_error"),
+        ("configuration", 503, "unavailable"),
+    ],
+)
+def test_semantic_search_maps_embedding_errors(
+    memory_client, monkeypatch, error, expected_status, expected_code
+):
+    from app.services.embedding_service import (
+        EmbeddingConfigurationError,
+        EmbeddingProviderError,
+    )
+
+    client, _ = memory_client
+    exception = (
+        EmbeddingProviderError("private provider details")
+        if error == "provider"
+        else EmbeddingConfigurationError("private configuration details")
+    )
+
+    class SearchService:
+        async def search(self, *_args, **_kwargs):
+            raise exception
+
+    monkeypatch.setattr(
+        "app.api.routes.memories.MemorySimilarityService", SearchService
+    )
+    response = client.post("/memories/search", json={"query": "valid"})
+    assert response.status_code == expected_status
+    assert response.json()["code"] == expected_code
+    assert "private" not in response.text

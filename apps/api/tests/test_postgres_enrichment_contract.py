@@ -6,9 +6,10 @@ Set AURA62_POSTGRES_TEST_URL to a disposable database whose name ends in
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -25,12 +26,16 @@ from app.core.config import settings
 from app.models.base import Base
 from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
+from app.models.memory_embedding_attempt import MemoryEmbeddingAttempt
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
-from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
+from app.repositories.memory_embedding_repository import (
+    EmbeddingClaim,
+    MemoryEmbeddingRepository,
+)
 from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
 from app.repositories.memory_similarity_repository import MemorySimilarityRepository
-from app.services.embedding_input import EMBEDDING_INPUT_VERSION
+from app.services.embedding_input import EMBEDDING_INPUT_VERSION, build_embedding_input
 
 API_ROOT = Path(__file__).parents[1]
 PRE_USAGE_REVISION = "b59a14d6e320"
@@ -109,6 +114,28 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
     command.upgrade(config, "head")
     inspector = inspect(engine)
     assert "memory_enrichment_attempts" in inspector.get_table_names(schema=schema)
+    assert "memory_embedding_attempts" in inspector.get_table_names(schema=schema)
+    embedding_attempt_columns = {
+        column["name"]
+        for column in inspector.get_columns("memory_embedding_attempts", schema=schema)
+    }
+    assert {
+        "claim_token",
+        "provider_outcome",
+        "indexing_outcome",
+        "input_tokens",
+        "total_tokens",
+        "estimated_cost",
+        "actual_billed_cost",
+    } <= embedding_attempt_columns
+    embedding_attempt_fk = inspector.get_foreign_keys(
+        "memory_embedding_attempts", schema=schema
+    )
+    assert any(
+        foreign_key["referred_table"] == "memories"
+        and foreign_key["options"].get("ondelete") == "SET NULL"
+        for foreign_key in embedding_attempt_fk
+    )
     assert "generation_id" in {
         column["name"]
         for column in inspector.get_columns("memory_enrichments", schema=schema)
@@ -488,6 +515,193 @@ def test_postgres_concurrent_embedding_workers_claim_one_job(
             session.get(Memory, memory_id).content
             == "Only one independent worker may claim this job."
         )
+    engine.dispose()
+
+
+def _seed_expired_embedding_attempt(engine, attempt_count: int):
+    now = datetime.now(UTC)
+    token = str(uuid4())
+    with Session(engine) as session:
+        memory = Memory(
+            title="Concurrent embedding audit",
+            content="Late provider responses must remain auditable.",
+            category="work",
+            is_favorite=False,
+            user_id="user-1",
+        )
+        session.add(memory)
+        session.flush()
+        source = build_embedding_input(memory.title, memory.content, None)
+        session.add(
+            MemoryEmbedding(
+                memory_id=memory.id,
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                status="processing",
+                input_version=EMBEDDING_INPUT_VERSION,
+                source_fingerprint=source.source_fingerprint,
+                desired_metadata_json={},
+                attempt_count=attempt_count,
+                claim_token=token,
+                lease_expires_at=now - timedelta(seconds=5),
+            )
+        )
+        session.add(
+            MemoryEmbeddingAttempt(
+                memory_id=memory.id,
+                claim_token=token,
+                attempt_number=attempt_count,
+                provider="openai",
+                requested_model="text-embedding-3-small",
+                dimensions=3,
+                source_fingerprint=source.source_fingerprint,
+                input_version=EMBEDDING_INPUT_VERSION,
+                provider_outcome="started",
+                indexing_outcome="pending",
+                started_at=now - timedelta(minutes=2),
+            )
+        )
+        session.commit()
+        claim = EmbeddingClaim(
+            memory_id=memory.id,
+            provider="openai",
+            model="text-embedding-3-small",
+            dimensions=3,
+            claim_token=token,
+            attempt_count=attempt_count,
+            input_version=EMBEDDING_INPUT_VERSION,
+            source_fingerprint=source.source_fingerprint,
+            input_text=source.text,
+        )
+    return claim
+
+
+def test_postgres_concurrent_provider_result_and_final_lease_maintenance(
+    postgres_schema, monkeypatch
+):
+    scoped_url, _schema = postgres_schema
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine = _postgres_vector_engine(scoped_url)
+    Base.metadata.create_all(engine)
+    claim = _seed_expired_embedding_attempt(engine, attempt_count=3)
+    result = SimpleNamespace(
+        model="text-embedding-3-small",
+        dimensions=3,
+        input_tokens=42,
+        total_tokens=42,
+        request_id="req-concurrent-result",
+    )
+    gate = Barrier(2)
+    now = datetime.now(UTC)
+
+    def persist_result():
+        with Session(engine) as session:
+            gate.wait(timeout=5)
+            return MemoryEmbeddingRepository(session).record_provider_result(
+                claim, result
+            )
+
+    def maintain_lease():
+        with Session(engine) as session:
+            gate.wait(timeout=5)
+            return MemoryEmbeddingRepository(session).fail_expired_final_attempts(now)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        persisted, expired_count = list(
+            pool.map(lambda fn: fn(), (persist_result, maintain_lease))
+        )
+
+    assert persisted is True
+    assert expired_count == 1
+    with Session(engine) as session:
+        attempt = (
+            session.query(MemoryEmbeddingAttempt)
+            .filter_by(claim_token=claim.claim_token)
+            .one()
+        )
+        row = session.get(
+            MemoryEmbedding,
+            (claim.memory_id, claim.provider, claim.model, claim.dimensions),
+        )
+        assert attempt.provider_outcome == "succeeded"
+        assert attempt.indexing_outcome == "unknown"
+        assert attempt.input_tokens == attempt.total_tokens == 42
+        assert attempt.request_id == "req-concurrent-result"
+        assert row is not None and row.status == "failed" and row.vector is None
+    engine.dispose()
+
+
+def test_postgres_concurrent_provider_result_and_lease_reclaim(
+    postgres_schema, monkeypatch
+):
+    scoped_url, _schema = postgres_schema
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine = _postgres_vector_engine(scoped_url)
+    Base.metadata.create_all(engine)
+    old_claim = _seed_expired_embedding_attempt(engine, attempt_count=1)
+    result = SimpleNamespace(
+        model="text-embedding-3-small",
+        dimensions=3,
+        input_tokens=43,
+        total_tokens=43,
+        request_id="req-reclaimed-result",
+    )
+    gate = Barrier(2)
+
+    def persist_result():
+        with Session(engine) as session:
+            gate.wait(timeout=5)
+            return MemoryEmbeddingRepository(session).record_provider_result(
+                old_claim, result
+            )
+
+    def reclaim_lease():
+        with Session(engine) as session:
+            gate.wait(timeout=5)
+            return MemoryEmbeddingRepository(session).claim()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result_future = pool.submit(persist_result)
+        reclaim_future = pool.submit(reclaim_lease)
+        persisted = result_future.result()
+        new_claim = reclaim_future.result()
+
+    assert persisted is True
+    assert new_claim is not None
+    assert new_claim.claim_token != old_claim.claim_token
+    with Session(engine) as session:
+        old_attempt = (
+            session.query(MemoryEmbeddingAttempt)
+            .filter_by(claim_token=old_claim.claim_token)
+            .one()
+        )
+        row = session.get(
+            MemoryEmbedding,
+            (old_claim.memory_id, old_claim.provider, old_claim.model, 3),
+        )
+        assert old_attempt.provider_outcome == "succeeded"
+        assert old_attempt.indexing_outcome == "unknown"
+        assert old_attempt.input_tokens == 43
+        assert old_attempt.request_id == "req-reclaimed-result"
+        assert row is not None and row.status == "processing"
+        assert row.claim_token == new_claim.claim_token
+        assert row.vector is None
+
+        assert not MemoryEmbeddingRepository(session).complete(
+            old_claim,
+            [1.0, 0.0, 0.0],
+            "openai",
+            "text-embedding-3-small",
+            3,
+        )
+        session.expire_all()
+        assert row.vector is None
+        assert row.claim_token == new_claim.claim_token
     engine.dispose()
 
 

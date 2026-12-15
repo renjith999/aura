@@ -7,7 +7,11 @@ from app.repositories.memory_embedding_repository import (
     EmbeddingClaim,
     MemoryEmbeddingRepository,
 )
-from app.services.embedding_service import EmbeddingService
+from app.services.embedding_cost import calculate_embedding_cost
+from app.services.embedding_service import (
+    EmbeddingConfigurationError,
+    EmbeddingService,
+)
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 1.0
@@ -28,6 +32,18 @@ async def process_memory_embedding() -> bool:
     try:
         service = EmbeddingService()
         result = await service.embed(claim.input_text)
+        estimate = None
+        if result.provider == "openai":
+            estimate = calculate_embedding_cost(
+                result.model,
+                result.input_tokens,
+                settings.openai_embedding_model_pricing,
+                settings.openai_embedding_pricing_version,
+            )
+        with SessionLocal() as session:
+            MemoryEmbeddingRepository(session).record_provider_result(
+                claim, result, estimate
+            )
         if result.provider != claim.provider or result.model != claim.model:
             _fail(claim, "provider_identity_changed", retryable=False)
             return True
@@ -40,22 +56,49 @@ async def process_memory_embedding() -> bool:
                 result.dimensions,
             )
         if not completed:
-            logger.info(
-                "Discarded stale embedding result for memory %s.", claim.memory_id
-            )
+            logger.info("Discarded stale embedding result.")
     except Exception as exc:
         retryable = bool(getattr(exc, "retryable", False))
+        error_model = getattr(exc, "returned_model", None)
+        error_tokens = getattr(exc, "input_tokens", None)
+        error_cost = (
+            calculate_embedding_cost(
+                error_model,
+                error_tokens,
+                settings.openai_embedding_model_pricing,
+                settings.openai_embedding_pricing_version,
+            )
+            if getattr(exc, "provider_succeeded", False) and error_model is not None
+            else None
+        )
+        try:
+            with SessionLocal() as session:
+                MemoryEmbeddingRepository(session).record_provider_failure(
+                    claim,
+                    type(exc).__name__,
+                    getattr(exc, "request_id", None),
+                    outcome=(
+                        "not_sent"
+                        if isinstance(exc, EmbeddingConfigurationError)
+                        else "failed"
+                    ),
+                    provider_succeeded=getattr(exc, "provider_succeeded", False),
+                    returned_model=error_model,
+                    dimensions=getattr(exc, "dimensions", None),
+                    input_tokens=error_tokens,
+                    total_tokens=getattr(exc, "total_tokens", None),
+                    cost_estimate=error_cost,
+                )
+        except Exception:
+            logger.error("Could not persist embedding provider failure metadata.")
         _fail(claim, type(exc).__name__, retryable)
-        logger.exception("Embedding attempt failed for memory %s.", claim.memory_id)
+        logger.error("Embedding attempt failed (%s).", type(exc).__name__)
     finally:
         if service is not None:
             try:
                 await service.aclose()
             except Exception:
-                logger.exception(
-                    "Could not close embedding provider client for memory %s.",
-                    claim.memory_id,
-                )
+                logger.error("Could not close embedding provider client.")
     return True
 
 

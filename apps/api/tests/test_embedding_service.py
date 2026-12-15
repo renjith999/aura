@@ -67,7 +67,7 @@ async def test_openai_embedding_uses_injected_client_and_config(monkeypatch):
         SimpleNamespace(
             data=[SimpleNamespace(embedding=[0.1, 0.2, 0.3])],
             model="embedding-test-model",
-            usage=SimpleNamespace(prompt_tokens=17),
+            usage=SimpleNamespace(prompt_tokens=17, total_tokens=17),
             _request_id="req-embedding-test",
         )
     )
@@ -84,6 +84,7 @@ async def test_openai_embedding_uses_injected_client_and_config(monkeypatch):
     assert result.model == "embedding-test-model"
     assert result.dimensions == 3
     assert result.input_tokens == 17
+    assert result.total_tokens == 17
     assert result.request_id == "req-embedding-test"
 
 
@@ -196,6 +197,27 @@ async def test_openai_embedding_rejects_malformed_vectors(monkeypatch, vector):
     assert exc_info.value.retryable is False
 
 
+@pytest.mark.asyncio
+async def test_malformed_openai_vector_preserves_response_usage_metadata(monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 2)
+    response = SimpleNamespace(
+        data=[SimpleNamespace(embedding=[0.1])],
+        model="embedding-test-model",
+        usage=SimpleNamespace(prompt_tokens=9, total_tokens=9),
+        _request_id="req-malformed-vector",
+    )
+
+    with pytest.raises(EmbeddingProviderError) as exc_info:
+        await EmbeddingService(client=_openai_client(response)).embed("input")
+
+    assert exc_info.value.provider_succeeded is True
+    assert exc_info.value.returned_model == "embedding-test-model"
+    assert exc_info.value.input_tokens == 9
+    assert exc_info.value.total_tokens == 9
+    assert exc_info.value.request_id == "req-malformed-vector"
+
+
 def _provider_error_cases():
     request = httpx.Request("POST", "https://api.openai.com/v1/embeddings")
     yield "connection", APIConnectionError(request=request), True
@@ -238,3 +260,21 @@ async def test_openai_embedding_normalizes_provider_errors(
         await EmbeddingService(client=client).embed("input")
 
     assert exc_info.value.retryable is retryable
+
+
+@pytest.mark.asyncio
+async def test_openai_embedding_error_preserves_provider_request_id(monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    request = httpx.Request("POST", "https://api.openai.com/v1/embeddings")
+    response = httpx.Response(
+        429,
+        headers={"x-request-id": "req-failed-embedding"},
+        request=request,
+    )
+    error = RateLimitError("rate limited", response=response, body=None)
+    client = _openai_client(side_effect=error)
+
+    with pytest.raises(EmbeddingProviderError) as exc_info:
+        await EmbeddingService(client=client).embed("input")
+
+    assert exc_info.value.request_id == "req-failed-embedding"

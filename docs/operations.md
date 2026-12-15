@@ -99,3 +99,11 @@ uv run ruff format --check app tests migrations
 ```
 
 PostgreSQL migration and concurrent-claim tests use a dedicated disposable database configured with `AURA62_POSTGRES_TEST_URL`; see the safety instructions in the API README before running them.
+
+Embedding attempts are audited in `memory_embedding_attempts`. Configure
+`OPENAI_EMBEDDING_PRICING_VERSION` and `OPENAI_EMBEDDING_MODEL_PRICING` only with
+approved rates. The configuration is separate from enrichment pricing; rates are
+snapshotted per attempt. Missing token usage or rate coverage leaves the estimate
+unknown. `actual_billed_cost` remains null until a billing reconciliation source is
+implemented. Do not add memory text, vectors, API keys, or raw provider errors to
+logs or audit rows.

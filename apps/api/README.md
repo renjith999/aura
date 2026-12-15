@@ -359,6 +359,32 @@ the old successful vector remains stored until a newer result is accepted. The A
 worker synchronizes existing memories at startup to backfill missing inputs and
 refresh them after source-format or provider changes.
 
+### Embedding usage audit and pricing
+
+Each embedding worker claim creates a metadata-only `memory_embedding_attempts` row.
+It records requested and returned model, provider, dimensions, source fingerprint and
+input version, reported input/total tokens, request ID, provider outcome, and indexing
+outcome. It never stores source text, vectors, API keys, or provider response bodies.
+Audit rows are retained when a memory is deleted; the nullable memory reference is set
+to null. Provider success is recorded before vector indexing is completed, so a stale
+or failed indexing result does not erase known provider usage. A worker crash before
+response metadata is saved is recorded as unknown after lease expiry; token counts and
+cost remain null in that case.
+
+Embedding estimates use a separate, versioned input-token rate configuration:
+
+```dotenv
+OPENAI_EMBEDDING_PRICING_VERSION=approved-embedding-rates-v1
+OPENAI_EMBEDDING_MODEL_PRICING={"text-embedding-3-small":{"input_per_million":"<approved-rate>"}}
+```
+
+Set rates only from an approved current price source. Estimates use `Decimal` and are
+snapshotted with the applied rate and configuration version. Missing token usage or
+price coverage produces a null estimate, not zero. Local sentence-transformer runs
+are audited with null token/cost values. `actual_billed_cost` is separate and remains
+null because billing reconciliation is not implemented. These records are distinct
+from Phase 2 enrichment usage and pricing.
+
 ### Resumable embedding backfill
 
 Run the enqueue-only backfill from the repository root. `--directory apps/api`

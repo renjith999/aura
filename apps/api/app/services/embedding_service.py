@@ -23,9 +23,25 @@ class EmbeddingConfigurationError(RuntimeError):
 class EmbeddingProviderError(RuntimeError):
     """Raised when an embedding provider fails."""
 
-    def __init__(self, message: str, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        retryable: bool = False,
+        request_id: str | None = None,
+        provider_succeeded: bool = False,
+        returned_model: str | None = None,
+        input_tokens: int | None = None,
+        total_tokens: int | None = None,
+        dimensions: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.request_id = request_id
+        self.provider_succeeded = provider_succeeded
+        self.returned_model = returned_model
+        self.input_tokens = input_tokens
+        self.total_tokens = total_tokens
+        self.dimensions = dimensions
 
 
 @lru_cache(maxsize=4)
@@ -48,6 +64,7 @@ class EmbeddingResult:
     model: str
     dimensions: int
     input_tokens: int | None = None
+    total_tokens: int | None = None
     request_id: str | None = None
 
 
@@ -107,29 +124,64 @@ class EmbeddingService:
             raise EmbeddingProviderError(
                 "OpenAI embedding request failed.",
                 retryable=self._is_retryable_provider_error(exc),
+                request_id=getattr(exc, "request_id", None),
             ) from exc
+
+        usage = getattr(response, "usage", None)
+        input_tokens = getattr(usage, "prompt_tokens", None)
+        total_tokens = getattr(usage, "total_tokens", None)
+        if (
+            not isinstance(input_tokens, int)
+            or isinstance(input_tokens, bool)
+            or input_tokens < 0
+        ):
+            input_tokens = None
+        if (
+            not isinstance(total_tokens, int)
+            or isinstance(total_tokens, bool)
+            or total_tokens < 0
+        ):
+            total_tokens = None
+        returned_model = getattr(response, "model", settings.openai_embedding_model)
+        request_id = getattr(response, "_request_id", None)
 
         if not response.data:
             raise EmbeddingProviderError(
-                "OpenAI returned no embedding data.", retryable=False
+                "OpenAI returned no embedding data.",
+                retryable=False,
+                request_id=request_id,
+                provider_succeeded=True,
+                returned_model=returned_model,
+                input_tokens=input_tokens,
+                total_tokens=total_tokens,
+                dimensions=settings.openai_embedding_dimensions,
             )
 
-        vector = self._validate_vector(
-            response.data[0].embedding,
-            expected_dimensions=settings.openai_embedding_dimensions,
-        )
-        usage = getattr(response, "usage", None)
-        input_tokens = getattr(usage, "prompt_tokens", None)
-        if not isinstance(input_tokens, int) or isinstance(input_tokens, bool):
-            input_tokens = None
+        try:
+            vector = self._validate_vector(
+                response.data[0].embedding,
+                expected_dimensions=settings.openai_embedding_dimensions,
+            )
+        except EmbeddingProviderError as exc:
+            raise EmbeddingProviderError(
+                str(exc),
+                retryable=False,
+                request_id=request_id,
+                provider_succeeded=True,
+                returned_model=returned_model,
+                input_tokens=input_tokens,
+                total_tokens=total_tokens,
+                dimensions=settings.openai_embedding_dimensions,
+            ) from exc
 
         return EmbeddingResult(
             vector=vector,
             provider="openai",
-            model=getattr(response, "model", settings.openai_embedding_model),
+            model=returned_model,
             dimensions=len(vector),
             input_tokens=input_tokens,
-            request_id=getattr(response, "_request_id", None),
+            total_tokens=total_tokens,
+            request_id=request_id,
         )
 
     def _embed_local(self, text: str) -> EmbeddingResult:

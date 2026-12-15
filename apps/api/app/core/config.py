@@ -22,6 +22,10 @@ class OpenAIModelPricing(BaseModel):
     cache_write_input_per_million: Decimal | None = Field(default=None, ge=0)
 
 
+class OpenAIEmbeddingPricing(BaseModel):
+    input_per_million: Decimal = Field(ge=0)
+
+
 class Settings(BaseSettings):
     app_name: str = Field(default="Aura API", min_length=1, max_length=100)
     app_version: str = Field(default="0.1.0", min_length=1, max_length=40)
@@ -51,6 +55,12 @@ class Settings(BaseSettings):
         default="unconfigured", min_length=1, max_length=80
     )
     openai_model_pricing: dict[str, OpenAIModelPricing] = Field(default_factory=dict)
+    openai_embedding_pricing_version: str = Field(
+        default="unconfigured", min_length=1, max_length=80
+    )
+    openai_embedding_model_pricing: dict[str, OpenAIEmbeddingPricing] = Field(
+        default_factory=dict
+    )
     database_url: SecretStr = Field(
         default=SecretStr("postgresql+psycopg://postgres:postgres@localhost:5432/aura"),
         repr=False,

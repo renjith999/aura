@@ -4,17 +4,19 @@ Set AURA62_POSTGRES_TEST_URL to a disposable database whose name ends in
 ``_aura62_test``. Each test creates and drops its own randomly named schema.
 """
 
+import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi.testclient import TestClient
 from pgvector.psycopg import register_vector
 from sqlalchemy import create_engine, delete, event, inspect, text
 from sqlalchemy.engine import make_url
@@ -23,6 +25,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.commands.embedding_backfill import BackfillOptions, run_backfill
 from app.core.config import settings
+from app.core.database import get_db_session
+from app.main import app
 from app.models.base import Base
 from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
@@ -36,6 +40,8 @@ from app.repositories.memory_embedding_repository import (
 from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
 from app.repositories.memory_similarity_repository import MemorySimilarityRepository
 from app.services.embedding_input import EMBEDDING_INPUT_VERSION, build_embedding_input
+from app.services.embedding_service import EmbeddingProviderError, EmbeddingResult
+from app.services.memory_embedding_tasks import process_memory_embedding
 
 API_ROOT = Path(__file__).parents[1]
 PRE_USAGE_REVISION = "b59a14d6e320"
@@ -516,6 +522,303 @@ def test_postgres_concurrent_embedding_workers_claim_one_job(
             == "Only one independent worker may claim this job."
         )
     engine.dispose()
+
+
+def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
+    postgres_schema, monkeypatch
+):
+    """Exercise authenticated API, durable job, worker, pgvector and search."""
+    scoped_url, _schema = postgres_schema
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine = _postgres_vector_engine(scoped_url)
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    def override_session():
+        with session_factory() as session:
+            yield session
+
+    async def hold_worker():
+        await asyncio.Event().wait()
+
+    async def skip_enrichment(*_args, **_kwargs):
+        return False
+
+    provider_started = Event()
+    allow_provider_response = Event()
+    failure_recorded = False
+
+    class FakeEmbeddingService:
+        async def embed(self, input_text):
+            nonlocal failure_recorded
+            if "Retryable first user's memory" in input_text and not failure_recorded:
+                failure_recorded = True
+                raise EmbeddingProviderError(
+                    "Deterministic transient provider failure.", retryable=True
+                )
+            if "Concurrent source version one" in input_text:
+                provider_started.set()
+                if not allow_provider_response.wait(timeout=10):
+                    raise TimeoutError("Test did not release the provider response.")
+            return EmbeddingResult(
+                vector=[1.0, 0.0, 0.0],
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                input_tokens=7,
+                total_tokens=7,
+                request_id="req-aura80-deterministic",
+            )
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr("app.main.run_memory_embedding_worker", hold_worker)
+    monkeypatch.setattr("app.main.run_memory_enrichment_worker", hold_worker)
+    monkeypatch.setattr(
+        "app.services.memory_embedding_tasks.SessionLocal", session_factory
+    )
+    monkeypatch.setattr(
+        "app.services.memory_embedding_tasks.EmbeddingService", FakeEmbeddingService
+    )
+    monkeypatch.setattr(
+        "app.services.memory_similarity_service.SessionLocal", session_factory
+    )
+    monkeypatch.setattr(
+        "app.services.memory_similarity_service.EmbeddingService", FakeEmbeddingService
+    )
+    monkeypatch.setattr(
+        "app.api.routes.memories.process_memory_enrichment", skip_enrichment
+    )
+
+    previous_overrides = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db_session] = override_session
+    try:
+        with TestClient(app) as client:
+            first_auth = client.post(
+                "/auth/register",
+                json={
+                    "email": "aura80-first@example.com",
+                    "password": "first-user-password",
+                },
+            )
+            second_auth = client.post(
+                "/auth/register",
+                json={
+                    "email": "aura80-second@example.com",
+                    "password": "second-user-password",
+                },
+            )
+            assert first_auth.status_code == 201
+            assert second_auth.status_code == 201
+            first_headers = {
+                "Authorization": f"Bearer {first_auth.json()['access_token']}"
+            }
+            second_headers = {
+                "Authorization": f"Bearer {second_auth.json()['access_token']}"
+            }
+
+            first_created = client.post(
+                "/memories",
+                headers=first_headers,
+                json={
+                    "title": "First user's note",
+                    "content": "Retryable first user's memory.",
+                    "category": "work",
+                },
+            )
+            second_created = client.post(
+                "/memories",
+                headers=second_headers,
+                json={
+                    "title": "Second user's note",
+                    "content": "Second user's private memory.",
+                    "category": "work",
+                },
+            )
+            assert first_created.status_code == 201
+            assert second_created.status_code == 201
+            first_id = first_created.json()["id"]
+            second_id = second_created.json()["id"]
+
+            with session_factory() as session:
+                first_job = session.get(
+                    MemoryEmbedding,
+                    (first_id, "openai", "text-embedding-3-small", 3),
+                )
+                second_job = session.get(
+                    MemoryEmbedding,
+                    (second_id, "openai", "text-embedding-3-small", 3),
+                )
+                assert first_job is not None and first_job.status == "pending"
+                assert second_job is not None and second_job.status == "pending"
+
+            assert asyncio.run(process_memory_embedding()) is True
+            with session_factory() as session:
+                first_job = session.get(
+                    MemoryEmbedding,
+                    (first_id, "openai", "text-embedding-3-small", 3),
+                )
+                assert first_job is not None and first_job.status == "failed"
+                assert first_job.next_retry_at is not None
+                failed_attempt = (
+                    session.query(MemoryEmbeddingAttempt)
+                    .filter_by(memory_id=first_id)
+                    .one()
+                )
+                assert failed_attempt.provider_outcome == "failed"
+                first_job.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+                session.commit()
+
+            assert asyncio.run(process_memory_embedding()) is True
+            assert asyncio.run(process_memory_embedding()) is True
+            with session_factory() as session:
+                first_job = session.get(
+                    MemoryEmbedding,
+                    (first_id, "openai", "text-embedding-3-small", 3),
+                )
+                second_job = session.get(
+                    MemoryEmbedding,
+                    (second_id, "openai", "text-embedding-3-small", 3),
+                )
+                assert first_job is not None and first_job.status == "completed"
+                assert second_job is not None and second_job.status == "completed"
+                assert first_job.vector == [1.0, 0.0, 0.0]
+                assert second_job.vector == [1.0, 0.0, 0.0]
+                vector_type = session.scalar(
+                    text(
+                        "SELECT pg_typeof(vector)::text FROM memory_embeddings "
+                        "WHERE memory_id=:memory_id"
+                    ),
+                    {"memory_id": first_id},
+                )
+                assert vector_type.endswith("vector")
+                successful_attempts = (
+                    session.query(MemoryEmbeddingAttempt)
+                    .filter_by(memory_id=first_id, provider_outcome="succeeded")
+                    .all()
+                )
+                assert len(successful_attempts) == 1
+                assert successful_attempts[0].indexing_outcome == "indexed"
+                assert successful_attempts[0].input_tokens == 7
+
+            first_search = client.post(
+                "/memories/search",
+                headers=first_headers,
+                json={"query": "similar memory", "limit": 10},
+            )
+            assert first_search.status_code == 200
+            assert [item["id"] for item in first_search.json()] == [first_id]
+
+            changed = client.patch(
+                f"/memories/{first_id}",
+                headers=first_headers,
+                json={"content": "Concurrent source version one."},
+            )
+            assert changed.status_code == 200
+            with session_factory() as session:
+                stale_job = session.get(
+                    MemoryEmbedding,
+                    (first_id, "openai", "text-embedding-3-small", 3),
+                )
+                assert stale_job is not None and stale_job.status == "pending"
+                previous_vector = list(stale_job.vector)
+                previous_indexed_fingerprint = stale_job.indexed_source_fingerprint
+                concurrent_fingerprint = stale_job.source_fingerprint
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stale_worker = pool.submit(
+                    lambda: asyncio.run(process_memory_embedding())
+                )
+                assert provider_started.wait(timeout=10)
+                newest = client.patch(
+                    f"/memories/{first_id}",
+                    headers=first_headers,
+                    json={"content": "Concurrent source version two."},
+                )
+                assert newest.status_code == 200
+                allow_provider_response.set()
+                assert stale_worker.result(timeout=15) is True
+
+            with session_factory() as session:
+                stale_job = session.get(
+                    MemoryEmbedding,
+                    (first_id, "openai", "text-embedding-3-small", 3),
+                )
+                assert stale_job is not None and stale_job.status == "pending"
+                assert stale_job.claim_token is None
+                assert stale_job.vector == previous_vector
+                indexed_fingerprint = stale_job.indexed_source_fingerprint
+                assert indexed_fingerprint == previous_indexed_fingerprint
+                stale_attempt = (
+                    session.query(MemoryEmbeddingAttempt)
+                    .filter_by(
+                        memory_id=first_id,
+                        source_fingerprint=concurrent_fingerprint,
+                    )
+                    .one()
+                )
+                assert stale_attempt.provider_outcome == "succeeded"
+                assert stale_attempt.indexing_outcome == "stale"
+
+            stale_search = client.post(
+                "/memories/search",
+                headers=first_headers,
+                json={"query": "similar memory", "limit": 10},
+            )
+            assert stale_search.status_code == 200
+            assert stale_search.json() == []
+
+            assert asyncio.run(process_memory_embedding()) is True
+            refreshed_search = client.post(
+                "/memories/search",
+                headers=first_headers,
+                json={"query": "similar memory", "limit": 10},
+            )
+            assert refreshed_search.status_code == 200
+            assert [item["id"] for item in refreshed_search.json()] == [first_id]
+
+            other_user_search = client.post(
+                "/memories/search",
+                headers=second_headers,
+                json={"query": "similar memory", "limit": 10},
+            )
+            assert other_user_search.status_code == 200
+            assert [item["id"] for item in other_user_search.json()] == [second_id]
+
+            with session_factory() as session:
+                audited_ids = [
+                    item.id
+                    for item in session.query(MemoryEmbeddingAttempt)
+                    .filter_by(memory_id=first_id)
+                    .all()
+                ]
+                assert audited_ids
+
+            deleted = client.delete(f"/memories/{first_id}", headers=first_headers)
+            assert deleted.status_code == 204
+            with session_factory() as session:
+                retained_attempts = (
+                    session.query(MemoryEmbeddingAttempt)
+                    .filter(MemoryEmbeddingAttempt.id.in_(audited_ids))
+                    .all()
+                )
+                assert len(retained_attempts) == len(audited_ids)
+                assert all(attempt.memory_id is None for attempt in retained_attempts)
+                assert (
+                    session.get(
+                        MemoryEmbedding,
+                        (first_id, "openai", "text-embedding-3-small", 3),
+                    )
+                    is None
+                )
+    finally:
+        allow_provider_response.set()
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+        engine.dispose()
 
 
 def _seed_expired_embedding_attempt(engine, attempt_count: int):

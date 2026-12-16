@@ -21,14 +21,14 @@ packages/
 
 - Python 3.13
 - uv
-- PostgreSQL 16 or newer
+- PostgreSQL 16 or newer with the pgvector extension available (required by the embedding migrations)
 - Node.js 22 or newer and pnpm 9 (`corepack enable` is recommended)
 
 ## Quick start
 
 1. Copy `apps/api/.env.example` to `apps/api/.env` and set any local values you need.
 2. Install Python dependencies: `uv sync --project apps/api --group dev`.
-3. Start the local PostgreSQL service with `docker compose up -d postgres`, then apply the schema from `apps/api/` with `uv run alembic upgrade head`. The API example database URL matches the Compose credentials; update it if you use another database.
+3. Start a local PostgreSQL 16 database with pgvector available. The included Compose service uses the plain `postgres:16-alpine` image and does not install pgvector; do not use it for the embedding migrations as-is. One reproducible alternative is the [pgvector PostgreSQL Docker image](https://github.com/pgvector/pgvector): `docker run --name aura-pgvector -e POSTGRES_DB=aura -e POSTGRES_USER=aura -e POSTGRES_PASSWORD=aura -p 5432:5432 -v aura-pgvector-data:/var/lib/postgresql/data -d pgvector/pgvector:pg16`. This uses the local example credentials and creates a dedicated persistent volume; if port 5432 is occupied, choose another host port and update `DATABASE_URL`. Ensure the migration role can run `CREATE EXTENSION IF NOT EXISTS vector`, then apply the schema from `apps/api/` with `uv run alembic upgrade head`.
 4. Install JavaScript workspace dependencies: `pnpm install`.
 5. Start the supported API and web development servers: `pnpm dev`.
 

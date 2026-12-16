@@ -4,11 +4,11 @@ The supported backend is the Python + FastAPI application in `app/`. The TypeScr
 
 ## Quick start
 
-Requirements: Python 3.13, [uv](https://docs.astral.sh/uv/), and PostgreSQL 16 or newer. From the repository root:
+Requirements: Python 3.13, [uv](https://docs.astral.sh/uv/), and PostgreSQL 16 or newer with pgvector installed and available to the migration role. The plain PostgreSQL image in the repository Compose file does not include pgvector; follow the [root quick start](../../README.md#quick-start) to start a pgvector-enabled local database. From the repository root:
 
 ```bash
 cp apps/api/.env.example apps/api/.env
-docker compose up -d postgres
+# Start/configure a pgvector-enabled PostgreSQL database as described above.
 uv sync --project apps/api --group dev
 cd apps/api
 uv run alembic upgrade head
@@ -200,32 +200,37 @@ Errors have a stable JSON shape and retain the `detail` field:
 
 Settings are loaded from environment variables or `apps/api/.env`; environment variables take precedence. The checked-in `apps/api/.env.example` is the local template.
 
-| Setting                                                                                                                                                                                                                        | Default                 | Notes                                                                           |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------- | ------------------------------------------------------------------------------- |
-| `APP_NAME`                                                                                                                                                                                                                     | `Aura API`              | FastAPI title                                                                   |
-| `APP_VERSION`                                                                                                                                                                                                                  | `0.1.0`                 | API version shown in docs                                                       |
-| `ENVIRONMENT`                                                                                                                                                                                                                  | `development`           | `development`, `test`, or `production`                                          |
-| `API_PORT`                                                                                                                                                                                                                     | `8000`                  | Must be 1–65535                                                                 |
-| `LOG_LEVEL`                                                                                                                                                                                                                    | `INFO`                  | DEBUG, INFO, WARNING, ERROR, or CRITICAL                                        |
-| `DATABASE_URL`                                                                                                                                                                                                                 | Local PostgreSQL URL    | Must be a valid SQLAlchemy URL                                                  |
-| `EMBEDDING_PROVIDER` | `openai` | `openai` uses the billed OpenAI API; `sentence-transformers` runs locally. |
-| `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embeddings model. |
-| `OPENAI_EMBEDDING_DIMENSIONS` | `1536` | OpenAI vector size; validate against the selected model. |
-| `SENTENCE_TRANSFORMERS_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local model; defaults to 384 dimensions. |
-| `SENTENCE_TRANSFORMERS_DIMENSIONS` | `384` | Required configured vector size for the selected local model; provider output must match. |
-| `AURA_EMBEDDING_WORKER_CONCURRENCY` | `2` | Embedding jobs processed concurrently per API process; must be between 1 and 10. |
-| `OPENAI_API_KEY`                                                                                                                                                                                                               | Empty                   | Optional at startup; required for `/chat` and provider-backed memory enrichment |
-| `OPENAI_PRICING_VERSION`                                                                                                                                                                                                       | `unconfigured`          | Version label copied into each enrichment attempt record                        |
-| `OPENAI_MODEL_PRICING`                                                                                                                                                                                                         | `{}`                    | JSON model-to-rate map; unset rates leave cost estimates unavailable            |
-| `ACCESS_TOKEN_TTL_SECONDS`                                                                                                                                                                                                     | `86400`                 | Must be 1–2592000                                                               |
-| `CHAT_RATE_LIMIT_PER_MINUTE`                                                                                                                                                                                                   | `10`                    | Requests allowed per user during the window                                     |
-| `CHAT_RATE_LIMIT_WINDOW_SECONDS`                                                                                                                                                                                               | `60`                    | Rolling usage window in seconds                                                 |
-| `CHAT_MAX_INPUT_CHARACTERS`                                                                                                                                                                                                    | `4000`                  | Maximum characters per chat message                                             |
-| `CHAT_MAX_OUTPUT_TOKENS`                                                                                                                                                                                                       | `1000`                  | Maximum provider output tokens per chat request                                 |
-| `WEB_ORIGIN`                                                                                                                                                                                                                   | `http://localhost:5173` | HTTP(S) browser origin allowed by CORS                                          |
+| Setting                                                                                                                                                                                                                        | Default                                  | Notes                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `APP_NAME`                                                                                                                                                                                                                     | `Aura API`                               | FastAPI title                                                                             |
+| `APP_VERSION`                                                                                                                                                                                                                  | `0.1.0`                                  | API version shown in docs                                                                 |
+| `ENVIRONMENT`                                                                                                                                                                                                                  | `development`                            | `development`, `test`, or `production`                                                    |
+| `API_PORT`                                                                                                                                                                                                                     | `8000`                                   | Must be 1–65535                                                                           |
+| `LOG_LEVEL`                                                                                                                                                                                                                    | `INFO`                                   | DEBUG, INFO, WARNING, ERROR, or CRITICAL                                                  |
+| `DATABASE_URL`                                                                                                                                                                                                                 | Local PostgreSQL URL                     | Must be a valid SQLAlchemy URL                                                            |
+| `EMBEDDING_PROVIDER`                                                                                                                                                                                                           | `openai`                                 | `openai` uses the billed OpenAI API; `sentence-transformers` runs locally.                |
+| `OPENAI_EMBEDDING_MODEL`                                                                                                                                                                                                       | `text-embedding-3-small`                 | OpenAI embeddings model.                                                                  |
+| `OPENAI_EMBEDDING_DIMENSIONS`                                                                                                                                                                                                  | `1536`                                   | OpenAI vector size; validate against the selected model.                                  |
+| `SENTENCE_TRANSFORMERS_MODEL`                                                                                                                                                                                                  | `sentence-transformers/all-MiniLM-L6-v2` | Local model; defaults to 384 dimensions.                                                  |
+| `SENTENCE_TRANSFORMERS_DIMENSIONS`                                                                                                                                                                                             | `384`                                    | Required configured vector size for the selected local model; provider output must match. |
+| `AURA_EMBEDDING_WORKER_CONCURRENCY`                                                                                                                                                                                            | `2`                                      | Embedding jobs processed concurrently per API process; must be between 1 and 10.          |
+| `OPENAI_API_KEY`                                                                                                                                                                                                               | Empty                                    | Optional at startup; required for `/chat` and provider-backed memory enrichment           |
+| `OPENAI_PRICING_VERSION`                                                                                                                                                                                                       | `unconfigured`                           | Version label copied into each enrichment attempt record                                  |
+| `OPENAI_MODEL_PRICING`                                                                                                                                                                                                         | `{}`                                     | JSON model-to-rate map; unset rates leave cost estimates unavailable                      |
+| `OPENAI_EMBEDDING_PRICING_VERSION`                                                                                                                                                                                             | `unconfigured`                           | Embedding-only pricing version snapshotted with each attempt.                             |
+| `OPENAI_EMBEDDING_MODEL_PRICING`                                                                                                                                                                                               | `{}`                                     | JSON map keyed by exact returned model; `input_per_million` is required for an estimate.  |
+| `ACCESS_TOKEN_TTL_SECONDS`                                                                                                                                                                                                     | `86400`                                  | Must be 1–2592000                                                                         |
+| `CHAT_RATE_LIMIT_PER_MINUTE`                                                                                                                                                                                                   | `10`                                     | Requests allowed per user during the window                                               |
+| `CHAT_RATE_LIMIT_WINDOW_SECONDS`                                                                                                                                                                                               | `60`                                     | Rolling usage window in seconds                                                           |
+| `CHAT_MAX_INPUT_CHARACTERS`                                                                                                                                                                                                    | `4000`                                   | Maximum characters per chat message                                                       |
+| `CHAT_MAX_OUTPUT_TOKENS`                                                                                                                                                                                                       | `1000`                                   | Maximum provider output tokens per chat request                                           |
+| `WEB_ORIGIN`                                                                                                                                                                                                                   | `http://localhost:5173`                  | HTTP(S) browser origin allowed by CORS                                                    |
 | Production requires `ENVIRONMENT=production` and an explicitly configured server database URL; SQLite is rejected. The OpenAI key and database URL are held as redacted secret settings. Invalid settings fail during startup. |
 
 For local embeddings, set `EMBEDDING_PROVIDER=sentence-transformers`, configure `SENTENCE_TRANSFORMERS_DIMENSIONS` to match the selected model, and install the optional dependency with `uv sync --project apps/api --extra local-embeddings`. Local mode does not call the OpenAI embeddings API; it downloads and runs the selected model on the host. OpenAI remains the default and requires `OPENAI_API_KEY` when the embedding service is constructed. Each provider/model/dimension combination has separate durable state, so model changes can coexist during re-indexing.
+
+OpenAI embedding indexing and semantic search require `OPENAI_API_KEY`; the key is
+optional at process startup and is not needed with the local provider.
 
 ## Architecture
 
@@ -279,7 +284,47 @@ curl -X POST http://localhost:8000/auth/register \
 ```
 
 List/search example: `GET /memories?query=project&category=work&is_favorite=false`. Search is a deterministic case-insensitive text match across title and content; results are ordered by newest creation time, then stable ID. Unknown and non-owned IDs return the same `404` response.
-Semantic search uses `POST /memories/search` with the same bearer authentication. The signed-in user's identity is taken from the token; callers cannot select another user. The request accepts `query` (1–2000 characters), `limit` (1–100, default 10), and optional `category`, `tags`, `entities`, and `min_importance` filters. Category uses the effective enrichment category; every requested tag must match, and any requested entity name may match. Results are an array containing the memory ID, title, original content, selected indexed metadata, and cosine similarity (0–1). No matches return `[]`. A provider failure returns `502`; missing embedding configuration returns `503`. The existing `GET /memories?query=...` remains a deterministic case-insensitive keyword search across title and content. See [architecture](../../docs/architecture.md), [database schema](../../docs/database.md), and [operations](../../docs/operations.md) for system boundaries, storage choices, and worker operations.
+
+### Semantic search
+
+`POST /memories/search` requires the same bearer authentication as other memory routes. The user ID comes from the authenticated token and is applied in the database query before ranking and limiting; callers cannot choose a user. Query text must be nonblank and at most 2000 characters. `limit` is an integer from 1 to 100 (default 10). The optional `category` uses the effective enrichment category; every requested tag must match, and any requested entity name may match. `min_importance` is an integer from 1 to 5. Unknown request fields are rejected. Tags use the enrichment correction normalization rules; entity names are trimmed and must be nonblank and at most 100 characters.
+
+Example request:
+
+```bash
+curl -X POST http://localhost:8000/memories/search \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <access-token>' \
+  -d '{"query":"What did I decide about the Aura database?","limit":5,"category":"work","tags":["aura"],"entities":["Aura"],"min_importance":2}'
+```
+
+The response is an array. Each result contains the original memory `id`, `title`, and `content`, selected indexed `metadata`, and a `similarity` score calculated as `1 - cosine_distance` (larger is closer; scores are not calibrated probabilities). Results are ordered by cosine distance ascending, then memory ID ascending for deterministic ties. A request with no matching current vectors returns `[]`.
+
+Example response:
+
+```json
+[
+  {
+    "id": "f0c5a18d-40e1-4a29-9bd4-16c986d7e61e",
+    "title": "Aura database decision",
+    "content": "Use PostgreSQL with pgvector for semantic retrieval.",
+    "metadata": {
+      "memory_category": "work",
+      "category": "work",
+      "memory_type": "decision",
+      "tags": ["aura"],
+      "entities": [{ "name": "Aura", "entity_type": "other" }],
+      "importance": 4,
+      "is_favorite": false
+    },
+    "similarity": 0.82
+  }
+]
+```
+
+The response metadata fields are `memory_category`, effective `category`, `memory_type`, `tags`, `entities`, `importance`, and `is_favorite`; missing list metadata is returned as an empty list and nullable metadata as `null`. `422` represents request validation errors, `401` unauthenticated access, `502` an embedding-provider failure, and `503` missing embedding configuration. API middleware also returns `X-Request-ID` for troubleshooting. The route does not expose the provider request, source fingerprint, vector, or another user's data.
+
+This endpoint performs semantic vector search through the configured embedding provider and PostgreSQL exact cosine retrieval. It is distinct from `GET /memories?query=...`, which performs deterministic case-insensitive keyword matching over title and content. The web UI does not currently expose semantic search. See [architecture](../../docs/architecture.md), [database schema](../../docs/database.md), and [operations](../../docs/operations.md) for system boundaries, storage, and worker operations.
 
 ## Memory enrichment worker
 
@@ -374,11 +419,11 @@ cost remain null in that case.
 Embedding estimates use a separate, versioned input-token rate configuration:
 
 ```dotenv
-OPENAI_EMBEDDING_PRICING_VERSION=approved-embedding-rates-v1
-OPENAI_EMBEDDING_MODEL_PRICING={"text-embedding-3-small":{"input_per_million":"<approved-rate>"}}
+OPENAI_EMBEDDING_PRICING_VERSION=unconfigured
+OPENAI_EMBEDDING_MODEL_PRICING={}
 ```
 
-Set rates only from an approved current price source. Estimates use `Decimal` and are
+These are the actual defaults. Set an approved pricing version and exact model-to-rate map only when approved rates are available; otherwise cost remains unknown. Estimates use `Decimal` and are
 snapshotted with the applied rate and configuration version. Missing token usage or
 price coverage produces a null estimate, not zero. Local sentence-transformer runs
 are audited with null token/cost values. `actual_billed_cost` is separate and remains
@@ -399,8 +444,7 @@ uv run --directory apps/api --project . python -m app.commands.embedding_backfil
 uv run --directory apps/api --project . python -m app.commands.embedding_backfill --batch-size 100
 ```
 
-The default batch size is 100 memories per transaction; accepted values are 1 to
-1000. The command captures a high-water memory ID at startup and pages by ordered
+The default batch size is 100 memories per transaction; accepted values are 1 to 1000. The command captures a high-water memory ID at startup and pages by ordered
 memory ID. Each batch commits independently. It reports scanned rows, candidates,
 newly queued work, already-current vectors, existing queued work, terminal failures,
 per-memory errors, and the last processed and resume cursors. A run with per-memory
@@ -465,7 +509,6 @@ foreign-key deletion behavior and downgrade. The concurrency scenario uses two
 independent PostgreSQL sessions competing to claim one pending job. Both tests skip
 when the disposable database URL is not configured.
 
-
 Semantic search request example:
 
 ```bash
@@ -474,7 +517,6 @@ curl -X POST http://localhost:8000/memories/search \
   -H 'Authorization: Bearer <access-token>' \
   -d '{"query":"database migration decisions","limit":10,"category":"work","tags":["postgresql"],"entities":["PostgreSQL"],"min_importance":3}'
 ```
-
 
 ## Semantic retrieval quality evaluation
 

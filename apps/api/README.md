@@ -478,3 +478,42 @@ uv run python -m app.evaluation.semantic_retrieval `
 The vector artifact records dataset version/checksum, input strategies, provider, model, dimensions, generation time, and code revision. The report records the vector artifact checksum and metric results. Keep these artifacts under version control so normal CI uses frozen synthetic vectors only. Review a new baseline before replacing the prior one; `--overwrite` is explicit for both outputs.
 
 The candidate absolute floors (Recall@5 ≥ 0.85, MRR@5 ≥ 0.75, nDCG@5 ≥ 0.80) and maximum 0.05 aggregate regression are provisional recommendations, not enforced gates. Review measured results before adopting any gate. Synthetic data is small and subjective, model aliases can drift, and these scores are not a substitute for evaluation on a broader consented dataset. Refreshing vectors performs provider calls; metric and frozen-vector tests do not.
+
+## AURA-78 vector search benchmark
+
+The benchmark tooling is isolated from production retrieval and uses only deterministic synthetic 1536-dimensional vectors. It does not call OpenAI. It captures exact results before creating ANN indexes, then compares HNSW and IVFFlat against that frozen ground truth. The simplified sweep has five modes: exact, two HNSW settings, and two IVFFlat settings. Four filter cases cover unfiltered search, category, category plus tags, and a query scoped to a small tenant. It records filtered Recall@10, undefined recall when exact results are empty, underfill, selectivity, latency percentiles, throughput, index-use validity, index build/size, vector insert/update timings, and `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON)` plans. A configuration is marked invalid if its intended index is absent from any captured plan. JSON and Markdown reports are written to `benchmark-results/aura78/`.
+
+The runner requires an already provisioned PostgreSQL 18 database with pgvector 0.8.7 installed. Set only `AURA78_BENCHMARK_DATABASE_URL` to the dedicated disposable database named exactly `aura_aura78_bench`, on `localhost`, `127.0.0.1`, or `::1`, with no URL query options. The URL port must equal `AURA78_BENCHMARK_PORT`; that setting defaults to `5432` and can select an alternate unprivileged port when the default is occupied. It resolves the approved host, rejects any non-loopback resolution, and pins the connection to a resolved loopback IP. It also checks `current_database()` before creating anything. It creates a uniquely named `aura78_<uuid>` schema and drops only that schema on completion; it never creates or drops the extension or touches application tables. Do not point it at `DATABASE_URL` or a development/production database.
+
+Run the default 10K and 100K suites only after provisioning and approving the dedicated benchmark database:
+
+```powershell
+$env:AURA78_BENCHMARK_DATABASE_URL = "postgresql+psycopg://user:password@localhost:5432/aura_aura78_bench"
+uv run python -m app.commands.aura78_vector_benchmark
+```
+
+The simplified 10K run uses exact, HNSW (`16/64/40` and `16/64/100`), and IVFFlat (`5/2` and `10/8`) configurations, with query concurrency `1` and `4` by default. The benchmark scenarios are unfiltered, category, category plus tags, and a small-tenant query.
+
+If port 5432 is occupied, configure a different loopback port consistently in both settings. For example, if a separate benchmark container publishes PostgreSQL on host port 55433:
+
+```powershell
+$env:AURA78_BENCHMARK_PORT = "55433"
+$env:AURA78_BENCHMARK_DATABASE_URL = "postgresql+psycopg://user:password@127.0.0.1:55433/aura_aura78_bench"
+uv run python -m app.commands.aura78_vector_benchmark
+```
+
+The 500K case is intentionally gated. Verify available RAM, free disk, PostgreSQL capacity and the disposable database first, then explicitly enable it:
+
+```powershell
+uv run python -m app.commands.aura78_vector_benchmark --sizes 10000 100000 500000 --allow-high-volume
+```
+
+The optional 1M case is disabled unless requested explicitly with both `--include-million` and `--allow-high-volume`. High-volume cases were not run as part of implementation verification. A successful run reports measured values only; it does not apply proposed acceptance thresholds or modify production search behavior.
+
+The default index sweep uses two HNSW configurations (`m=16`, `ef_construction=64`, `ef_search=40/100`) and two row-count-derived IVFFlat configurations. Custom sweeps can be supplied with repeatable `--hnsw-config M EF_CONSTRUCTION EF_SEARCH` and `--ivfflat-config LISTS PROBES` options, with at most four per family. Each configuration has a unique identity. Example: `--hnsw-config 16 64 40 --hnsw-config 24 100 100 --ivfflat-config 10 4 --ivfflat-config 20 8`.
+
+Set `--dataset-seed` and `--query-seed` independently to reproduce a dataset and its query vectors; both values are recorded in JSON and Markdown reports. The legacy `--seed` option remains an alias for `--dataset-seed`. Reports also include the Git revision and whether the working tree was modified when available.
+
+Reports label client platform/CPU separately from PostgreSQL-server resources. Server CPU, memory, and free disk are marked unavailable when they cannot be queried; client values are never presented as server values. Query warmup samples are timed separately and excluded from latency percentiles. Initial load and index build execution and transaction commit durations are reported separately. Write samples report insert execution and commit separately; vector updates report backup, update execution, restore, and commit separately. The report contains measured values only; no estimates are mixed into benchmark measurements. Exact baseline plans show ANN index use as not applicable; HNSW and IVFFlat configurations are valid only when the intended index appears in every captured plan.
+
+Each run writes uniquely named JSON and Markdown reports with `completed`, `failed`, or `interrupted` status. When a stage fails, the incomplete report retains completed configurations, per-query samples and other measurements collected so far, the active stage/configuration, a redacted error description, and schema cleanup outcome. Ctrl+C is recorded as an interrupted run where the process can complete cleanup and report writing. A report writing failure is raised to the caller; the runner makes a separate best-effort failed report and does not replace an existing report.

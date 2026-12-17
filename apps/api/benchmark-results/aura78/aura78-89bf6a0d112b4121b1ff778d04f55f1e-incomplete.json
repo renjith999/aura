@@ -1,0 +1,70 @@
+{
+  "report_version": 3,
+  "run_id": "89bf6a0d112b4121b1ff778d04f55f1e",
+  "status": "failed",
+  "started_at": "2026-12-15T05:32:56.279774+00:00",
+  "ended_at": "2026-12-15T05:32:56.450794+00:00",
+  "dataset_sizes": [
+    500000
+  ],
+  "measurement_kind": "measured",
+  "estimated_values_included": false,
+  "generated_at": "2026-12-15T05:32:56.279774+00:00",
+  "dataset_seed": 7801,
+  "query_seed": 7801,
+  "source_control": {
+    "git_metadata_available": true,
+    "source_revision": "14dcbd3e669fde71187f0c1e0686287c19a00c33",
+    "working_tree_modified": true
+  },
+  "dimensions": 1536,
+  "top_k": 10,
+  "concurrency_levels": [
+    1,
+    4,
+    8
+  ],
+  "environment": {
+    "client_platform": "Windows-11-10.0.26300-SP0",
+    "python_version": "3.13.15",
+    "client_cpu_count": 12,
+    "database_server_cpu_count": null,
+    "database_server_memory_bytes": null,
+    "database_server_free_disk_bytes": null
+  },
+  "datasets": [],
+  "plans": [],
+  "progress": {
+    "current_stage": "setup",
+    "last_successfully_completed_stage": null,
+    "current_dataset_size": null,
+    "current_index_configuration": null,
+    "completed_dataset_configurations": [],
+    "completed_index_configurations": [],
+    "exact_ground_truth": [],
+    "query_samples": [],
+    "throughput_samples": []
+  },
+  "cleanup": {
+    "schema_cleanup_attempted": false,
+    "schema_cleanup_succeeded": null,
+    "schema_cleanup_error": null,
+    "engine_dispose_attempted": false,
+    "engine_dispose_succeeded": null,
+    "engine_dispose_error": null
+  },
+  "report_writing": {
+    "attempted": true,
+    "succeeded": true,
+    "error": null
+  },
+  "failure": {
+    "stage": "setup",
+    "exception_type": "ValueError",
+    "description": "500K/1M runs require separate capacity review and allow_high_volume=True."
+  },
+  "report_files": {
+    "json": "aura78-89bf6a0d112b4121b1ff778d04f55f1e-incomplete.json",
+    "markdown": "aura78-89bf6a0d112b4121b1ff778d04f55f1e-incomplete.md"
+  }
+}

@@ -1,0 +1,211 @@
+{
+  "dataset_version": "semantic-retrieval-v1",
+  "relevance_rubric": {
+    "0": "Not relevant to the query.",
+    "1": "Topically related but does not answer the information need.",
+    "2": "Useful supporting or partial answer.",
+    "3": "Direct, complete answer."
+  },
+  "memories": [
+    {
+      "id": "mem-api-stack",
+      "title": "AuraLab API stack",
+      "content": "The synthetic AuraLab service exposes HTTP endpoints using FastAPI and Python.",
+      "effective_summary": "AuraLab's API uses FastAPI and Python."
+    },
+    {
+      "id": "mem-vector-store",
+      "title": "Vector storage",
+      "content": "Synthetic embedding vectors are stored in PostgreSQL using the pgvector extension.",
+      "effective_summary": "PostgreSQL with pgvector stores embedding vectors."
+    },
+    {
+      "id": "mem-index-worker",
+      "title": "Index worker recovery",
+      "content": "A durable worker claims embedding jobs with leases and retries expired work after a process restart.",
+      "effective_summary": "Leased embedding jobs recover after worker restarts."
+    },
+    {
+      "id": "mem-auth-boundary",
+      "title": "Account isolation",
+      "content": "Every memory lookup filters by the authenticated account identifier in the database query.",
+      "effective_summary": "Database queries enforce authenticated account ownership."
+    },
+    {
+      "id": "mem-solar-array",
+      "title": "Solar array maintenance",
+      "content": "A synthetic solar installation uses inverter telemetry to detect a drop in panel output.",
+      "effective_summary": "Inverter telemetry helps identify underperforming solar panels."
+    },
+    {
+      "id": "mem-water-sensor",
+      "title": "Water quality sensors",
+      "content": "A synthetic watershed project records pH and turbidity readings at fixed sampling points.",
+      "effective_summary": "The watershed tracks pH and turbidity measurements."
+    },
+    {
+      "id": "mem-fermentation",
+      "title": "Fermentation temperature",
+      "content": "A synthetic food lab controls fermentation temperature to keep each culture within its target range.",
+      "effective_summary": "Temperature control keeps fermentation cultures in range."
+    },
+    {
+      "id": "mem-record-retention",
+      "title": "Archive retention policy",
+      "content": "A synthetic archive retains approved records for seven years and logs each scheduled deletion.",
+      "effective_summary": "Approved archive records are retained seven years with deletion logs."
+    },
+    {
+      "id": "mem-cargo-route",
+      "title": "Cargo route planning",
+      "content": "A synthetic logistics team chooses shipping routes using transit time, capacity, and weather risk.",
+      "effective_summary": "Cargo routes balance travel time, capacity, and weather."
+    },
+    {
+      "id": "mem-urban-garden",
+      "title": "Seedling growth conditions",
+      "content": "A synthetic urban garden tracks soil moisture, light exposure, and drainage for seedling beds.",
+      "effective_summary": "Seedling beds are monitored for moisture, light, and drainage."
+    },
+    {
+      "id": "mem-machine-calibration",
+      "title": "Machine calibration checks",
+      "content": "A synthetic workshop calibrates a pressure gauge against a certified reference before each test series.",
+      "effective_summary": "Pressure gauges are checked against a certified reference."
+    },
+    {
+      "id": "mem-library-catalog",
+      "title": "Library catalog search",
+      "content": "A synthetic library catalog indexes author, title, subject headings, and publication year.",
+      "effective_summary": "Catalog records can be found by author, title, subject, or year."
+    }
+  ],
+  "queries": [
+    {
+      "id": "q-exact-fastapi",
+      "kind": "exact_match",
+      "text": "FastAPI",
+      "relevance": {
+        "mem-api-stack": 3
+      }
+    },
+    {
+      "id": "q-paraphrase-api",
+      "kind": "paraphrase",
+      "text": "Which framework and programming language run AuraLab's web service?",
+      "relevance": {
+        "mem-api-stack": 3
+      }
+    },
+    {
+      "id": "q-related-api",
+      "kind": "related_concept",
+      "text": "What technology exposes the service's HTTP endpoints?",
+      "relevance": {
+        "mem-api-stack": 3
+      }
+    },
+    {
+      "id": "q-exact-pgvector",
+      "kind": "exact_match",
+      "text": "pgvector",
+      "relevance": {
+        "mem-vector-store": 3
+      }
+    },
+    {
+      "id": "q-paraphrase-storage",
+      "kind": "paraphrase",
+      "text": "Where are the semantic representations persisted?",
+      "relevance": {
+        "mem-vector-store": 3
+      }
+    },
+    {
+      "id": "q-related-jobs",
+      "kind": "related_concept",
+      "text": "How does indexing recover tasks after a worker crashes?",
+      "relevance": {
+        "mem-index-worker": 3
+      }
+    },
+    {
+      "id": "q-account-boundary",
+      "kind": "paraphrase",
+      "text": "How does the search prevent returning another account's notes?",
+      "relevance": {
+        "mem-auth-boundary": 3
+      }
+    },
+    {
+      "id": "q-solar",
+      "kind": "related_concept",
+      "text": "What signals indicate that a photovoltaic panel is producing less?",
+      "relevance": {
+        "mem-solar-array": 3
+      }
+    },
+    {
+      "id": "q-water",
+      "kind": "paraphrase",
+      "text": "Which measurements describe the condition of the watershed?",
+      "relevance": {
+        "mem-water-sensor": 3
+      }
+    },
+    {
+      "id": "q-fermentation",
+      "kind": "related_concept",
+      "text": "How is a culture kept in its safe process range?",
+      "relevance": {
+        "mem-fermentation": 3
+      }
+    },
+    {
+      "id": "q-retention",
+      "kind": "exact_match",
+      "text": "seven years",
+      "relevance": {
+        "mem-record-retention": 3
+      }
+    },
+    {
+      "id": "q-cargo-ambiguous",
+      "kind": "ambiguous",
+      "text": "How are routes selected?",
+      "relevance": {
+        "mem-cargo-route": 3,
+        "mem-solar-array": 1
+      }
+    },
+    {
+      "id": "q-stored-ambiguous",
+      "kind": "ambiguous",
+      "text": "What information is stored?",
+      "relevance": {
+        "mem-vector-store": 2,
+        "mem-water-sensor": 2,
+        "mem-library-catalog": 2,
+        "mem-record-retention": 1
+      }
+    },
+    {
+      "id": "q-negative-invoice",
+      "kind": "negative",
+      "text": "What was the tax amount on a Portugal invoice?",
+      "relevance": {}
+    },
+    {
+      "id": "q-negative-space",
+      "kind": "negative",
+      "text": "Who was selected for the 2028 lunar landing crew?",
+      "relevance": {}
+    },
+    {
+      "id": "q-negative-capital",
+      "kind": "negative",
+      "text": "What is the capital city of Iceland?",
+      "relevance": {}
+    }
+  ]
+}

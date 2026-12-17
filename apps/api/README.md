@@ -448,3 +448,33 @@ curl -X POST http://localhost:8000/memories/search \
   -H 'Authorization: Bearer <access-token>' \
   -d '{"query":"database migration decisions","limit":10,"category":"work","tags":["postgresql"],"entities":["PostgreSQL"],"min_importance":3}'
 ```
+
+
+## Semantic retrieval quality evaluation
+
+The version-controlled synthetic corpus is `evaluation/semantic_retrieval/v1.json`. Its `semantic-retrieval-v1` dataset uses stable IDs and relevance grades: 0 = not relevant, 1 = related but not an answer, 2 = useful partial support, and 3 = direct complete answer. It spans synthetic software, environmental monitoring, food science, records, logistics, gardening, equipment, and library examples. Query judgments cover exact matches, paraphrases, related concepts, ambiguous requests, and negatives. Bump the dataset version when memories, queries, judgments, or rubric change; do not silently rewrite an existing version.
+
+The evaluator reports Recall@3/5/10, MRR@3/5/10, and graded nDCG@3/5/10. Positive queries are macro-averaged overall and by query kind; negative queries are excluded from those denominators and reported separately with ranked top results and top-1 similarity distributions. Search currently has no score cutoff, so negative queries are diagnostic and are not expected to return an empty list.
+
+The compared input strategies are current `memory-v1` (title + original content + effective summary), `title-content-v1` (summary ablation), and `title-summary-v1`. These are evaluation-only renderers; they do not alter production indexing or search behavior. The current production query embeds the user query once, then the exact PostgreSQL repository ranks vectors with cosine similarity and stable ID tie-breaking.
+
+After the frozen vector artifact is present, reproduce the offline report without provider calls:
+
+```powershell
+cd apps/api
+uv run python -m app.evaluation.semantic_retrieval
+```
+
+Generate vectors and a measured baseline explicitly with the configured OpenAI provider. This makes live API calls and may incur provider charges; it refuses to replace existing artifacts unless `--overwrite` is supplied:
+
+```powershell
+cd apps/api
+uv run python -m app.evaluation.semantic_retrieval `
+  --refresh-vectors `
+  --vectors evaluation/semantic_retrieval/vectors-v1.json `
+  --report evaluation/semantic_retrieval/baseline-v1.json
+```
+
+The vector artifact records dataset version/checksum, input strategies, provider, model, dimensions, generation time, and code revision. The report records the vector artifact checksum and metric results. Keep these artifacts under version control so normal CI uses frozen synthetic vectors only. Review a new baseline before replacing the prior one; `--overwrite` is explicit for both outputs.
+
+The candidate absolute floors (Recall@5 ≥ 0.85, MRR@5 ≥ 0.75, nDCG@5 ≥ 0.80) and maximum 0.05 aggregate regression are provisional recommendations, not enforced gates. Review measured results before adopting any gate. Synthetic data is small and subjective, model aliases can drift, and these scores are not a substitute for evaluation on a broader consented dataset. Refreshing vectors performs provider calls; metric and frozen-vector tests do not.

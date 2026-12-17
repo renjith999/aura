@@ -25,14 +25,14 @@ RETRY_DELAYS_SECONDS = (5, 30)
 @dataclass(frozen=True)
 class EmbeddingClaim:
     memory_id: str
-    claim_token: str
-    attempt_count: int
-    source_fingerprint: str
-    source_canonical: str
-    input_text: str
     provider: str
     model: str
-    requested_dimensions: int | None
+    dimensions: int
+    claim_token: str
+    attempt_count: int
+    input_version: str
+    source_fingerprint: str
+    input_text: str
 
 
 @dataclass(frozen=True)
@@ -41,17 +41,21 @@ class EmbeddingSource:
     metadata: dict[str, object]
     provider: str
     model: str
-    dimensions: int | None
+    dimensions: int
 
 
-def _embedding_identity() -> tuple[str, str, int | None]:
+def _embedding_identity() -> tuple[str, str, int]:
     if settings.embedding_provider == "openai":
         return (
             "openai",
             settings.openai_embedding_model,
             settings.openai_embedding_dimensions,
         )
-    return "sentence-transformers", settings.sentence_transformers_model, None
+    return (
+        "sentence-transformers",
+        settings.sentence_transformers_model,
+        settings.sentence_transformers_dimensions,
+    )
 
 
 def _load_source(session: Session, memory_id: str) -> EmbeddingSource | None:
@@ -73,105 +77,98 @@ def _load_source(session: Session, memory_id: str) -> EmbeddingSource | None:
     def effective(field: str, base: object = None) -> object:
         return overrides.get(field, base)
 
-    enrichment_category = enrichment.category if enrichment is not None else None
-    enrichment_type = enrichment.memory_type if enrichment is not None else None
-    enrichment_tags = enrichment.tags if enrichment is not None else []
-    enrichment_entities = enrichment.entities if enrichment is not None else []
-    enrichment_importance = enrichment.importance if enrichment is not None else None
     metadata: dict[str, object] = {
         "user_id": memory.user_id,
         "memory_category": memory.category,
         "is_favorite": memory.is_favorite,
-        "category": effective("category", enrichment_category),
-        "memory_type": effective("memory_type", enrichment_type),
-        "tags": effective("tags", enrichment_tags),
-        "entities": effective("entities", enrichment_entities),
-        "importance": effective("importance", enrichment_importance),
+        "category": effective("category", enrichment.category if enrichment else None),
+        "memory_type": effective(
+            "memory_type", enrichment.memory_type if enrichment else None
+        ),
+        "tags": effective("tags", enrichment.tags if enrichment else []),
+        "entities": effective("entities", enrichment.entities if enrichment else []),
+        "importance": effective(
+            "importance", enrichment.importance if enrichment else None
+        ),
     }
-    return EmbeddingSource(source, metadata, *_embedding_identity())
+    provider, model, dimensions = _embedding_identity()
+    return EmbeddingSource(source, metadata, provider, model, dimensions)
 
 
 class MemoryEmbeddingRepository:
-    """Persists embedding input, job state, metadata and latest successful vector."""
+    """Persists embedding jobs while rebuilding canonical input from live records."""
 
     def __init__(self, session: Session) -> None:
         self.session = session
 
+    def _record(
+        self, memory_id: str, current: EmbeddingSource
+    ) -> MemoryEmbedding | None:
+        return self.session.get(
+            MemoryEmbedding,
+            (memory_id, current.provider, current.model, current.dimensions),
+        )
+
     def synchronize_all(self, now: datetime | None = None) -> int:
-        """Backfill memories and refresh inputs after provider/version changes."""
         now = now or datetime.now(UTC)
-        memory_ids = list(self.session.scalars(select(Memory.id).order_by(Memory.id)))
-        changed = sum(
-            self.enqueue_for_memory(memory_id, now) for memory_id in memory_ids
+        count = sum(
+            self.enqueue_for_memory(memory_id, now)
+            for memory_id in self.session.scalars(select(Memory.id).order_by(Memory.id))
         )
         self.session.commit()
-        return changed
+        return count
 
     def enqueue_for_memory(self, memory_id: str, now: datetime | None = None) -> bool:
         now = now or datetime.now(UTC)
         current = _load_source(self.session, memory_id)
         if current is None:
             return False
-        record = self.session.scalar(
-            select(MemoryEmbedding)
-            .where(MemoryEmbedding.memory_id == memory_id)
-            .with_for_update()
-        )
-        metadata_changed = (
-            record is not None and record.metadata_json != current.metadata
-        )
+        record = self._record(memory_id, current)
         if record is None:
-            record = MemoryEmbedding(
-                memory_id=memory_id,
-                status="pending",
-                input_version=EMBEDDING_INPUT_VERSION,
-                source_fingerprint=current.source.source_fingerprint,
-                source_canonical=current.source.canonical_source,
-                input_text=current.source.text,
-                provider=current.provider,
-                model=current.model,
-                requested_dimensions=current.dimensions,
-                metadata_json=current.metadata,
-                created_at=now,
-                updated_at=now,
+            self.session.add(
+                MemoryEmbedding(
+                    memory_id=memory_id,
+                    provider=current.provider,
+                    model=current.model,
+                    dimensions=current.dimensions,
+                    status="pending",
+                    input_version=EMBEDDING_INPUT_VERSION,
+                    source_fingerprint=current.source.source_fingerprint,
+                    desired_metadata_json=current.metadata,
+                    created_at=now,
+                    updated_at=now,
+                )
             )
-            self.session.add(record)
             return True
-
-        identity_changed = (
-            record.provider != current.provider
-            or record.model != current.model
-            or (
-                current.dimensions is not None
-                and record.requested_dimensions != current.dimensions
-            )
-        )
         source_changed = (
             record.input_version != EMBEDDING_INPUT_VERSION
             or record.source_fingerprint != current.source.source_fingerprint
         )
-        record.metadata_json = current.metadata
+        metadata_changed = record.desired_metadata_json != current.metadata
+        if not source_changed and not metadata_changed:
+            return False
+        was_current = (
+            record.indexed_source_fingerprint == record.source_fingerprint
+            and record.indexed_input_version == record.input_version
+        )
+        record.desired_metadata_json = current.metadata
+        if source_changed:
+            record.input_version = EMBEDDING_INPUT_VERSION
+            record.source_fingerprint = current.source.source_fingerprint
+            record.status = "pending"
+            record.attempt_count = 0
+            record.last_error = None
+            record.next_retry_at = None
+            record.lease_expires_at = None
+            record.claim_token = None
+        elif was_current:
+            record.indexed_metadata_json = current.metadata
         record.updated_at = now
-        if not identity_changed and not source_changed:
-            return metadata_changed
-
-        record.status = "pending"
-        record.input_version = EMBEDDING_INPUT_VERSION
-        record.source_fingerprint = current.source.source_fingerprint
-        record.source_canonical = current.source.canonical_source
-        record.input_text = current.source.text
-        record.provider = current.provider
-        record.model = current.model
-        record.requested_dimensions = current.dimensions
-        record.attempt_count = 0
-        record.last_error = None
-        record.next_retry_at = None
-        record.lease_expires_at = None
-        record.claim_token = None
-        return True
+        return source_changed or metadata_changed
 
     def claim(self, now: datetime | None = None) -> EmbeddingClaim | None:
         now = now or datetime.now(UTC)
+        provider, model, dimensions = _embedding_identity()
         eligible = or_(
             and_(
                 MemoryEmbedding.status == "pending",
@@ -179,20 +176,23 @@ class MemoryEmbeddingRepository:
             ),
             and_(
                 MemoryEmbedding.status == "failed",
-                MemoryEmbedding.next_retry_at.is_not(None),
                 MemoryEmbedding.next_retry_at <= now,
                 MemoryEmbedding.attempt_count < MAX_ATTEMPTS,
             ),
             and_(
                 MemoryEmbedding.status == "processing",
-                MemoryEmbedding.lease_expires_at.is_not(None),
                 MemoryEmbedding.lease_expires_at <= now,
                 MemoryEmbedding.attempt_count < MAX_ATTEMPTS,
             ),
         )
         record = self.session.scalar(
             select(MemoryEmbedding)
-            .where(eligible)
+            .where(
+                eligible,
+                MemoryEmbedding.provider == provider,
+                MemoryEmbedding.model == model,
+                MemoryEmbedding.dimensions == dimensions,
+            )
             .order_by(MemoryEmbedding.created_at, MemoryEmbedding.memory_id)
             .limit(1)
             .with_for_update(skip_locked=True)
@@ -200,31 +200,39 @@ class MemoryEmbeddingRepository:
         if record is None:
             self.session.rollback()
             return None
-        claim_token = str(uuid4())
+        current = _load_source(self.session, record.memory_id)
+        if (
+            current is None
+            or current.source.source_fingerprint != record.source_fingerprint
+        ):
+            self.enqueue_for_memory(record.memory_id, now)
+            self.session.commit()
+            return None
+        token = str(uuid4())
         record.status = "processing"
         record.attempt_count += 1
-        record.claim_token = claim_token
+        record.claim_token = token
         record.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
         record.next_retry_at = None
         record.last_error = None
         record.updated_at = now
         claim = EmbeddingClaim(
             memory_id=record.memory_id,
-            claim_token=claim_token,
-            attempt_count=record.attempt_count,
-            source_fingerprint=record.source_fingerprint,
-            source_canonical=record.source_canonical,
-            input_text=record.input_text,
             provider=record.provider,
             model=record.model,
-            requested_dimensions=record.requested_dimensions,
+            dimensions=record.dimensions,
+            claim_token=token,
+            attempt_count=record.attempt_count,
+            input_version=record.input_version,
+            source_fingerprint=record.source_fingerprint,
+            input_text=current.source.text,
         )
         self.session.commit()
         return claim
 
     def fail_expired_final_attempts(self, now: datetime | None = None) -> int:
         now = now or datetime.now(UTC)
-        expired = list(
+        records = list(
             self.session.scalars(
                 select(MemoryEmbedding).where(
                     MemoryEmbedding.status == "processing",
@@ -233,18 +241,13 @@ class MemoryEmbeddingRepository:
                 )
             )
         )
-        for record in expired:
+        for record in records:
             record.status = "failed"
             record.last_error = "worker_lease_expired"
-            record.next_retry_at = None
-            record.lease_expires_at = None
-            record.claim_token = None
+            record.next_retry_at = record.lease_expires_at = record.claim_token = None
             record.updated_at = now
-        if expired:
-            self.session.commit()
-        else:
-            self.session.rollback()
-        return len(expired)
+        self.session.commit() if records else self.session.rollback()
+        return len(records)
 
     def complete(
         self,
@@ -256,46 +259,40 @@ class MemoryEmbeddingRepository:
         now: datetime | None = None,
     ) -> bool:
         now = now or datetime.now(UTC)
-        record = self.session.get(MemoryEmbedding, claim.memory_id)
+        key = (claim.memory_id, claim.provider, claim.model, claim.dimensions)
+        record = self.session.get(MemoryEmbedding, key)
         current = _load_source(self.session, claim.memory_id)
         if (
             record is None
             or current is None
             or record.status != "processing"
             or record.claim_token != claim.claim_token
+            or record.input_version != claim.input_version
             or record.source_fingerprint != claim.source_fingerprint
             or current.source.source_fingerprint != claim.source_fingerprint
-            or record.provider != claim.provider
-            or record.model != claim.model
-            or current.provider != claim.provider
-            or current.model != claim.model
-            or current.dimensions not in (None, dimensions)
-            or (claim.requested_dimensions not in (None, dimensions))
+            or (provider, model, dimensions)
+            != (claim.provider, claim.model, claim.dimensions)
         ):
             if (
                 record is not None
-                and current is not None
-                and record.status == "processing"
                 and record.claim_token == claim.claim_token
+                and current is not None
             ):
                 self.enqueue_for_memory(claim.memory_id, now)
                 self.session.commit()
-                return False
-            self.session.rollback()
+            else:
+                self.session.rollback()
             return False
         record.vector = vector
-        record.dimensions = dimensions
         record.indexed_source_fingerprint = claim.source_fingerprint
-        record.indexed_input_version = EMBEDDING_INPUT_VERSION
+        record.indexed_input_version = claim.input_version
         record.indexed_provider = provider
         record.indexed_model = model
-        record.metadata_json = current.metadata
+        record.indexed_metadata_json = current.metadata
         record.status = "completed"
-        record.claim_token = None
-        record.lease_expires_at = None
-        record.next_retry_at = None
+        record.indexed_at = record.updated_at = now
+        record.claim_token = record.lease_expires_at = record.next_retry_at = None
         record.last_error = None
-        record.updated_at = now
         self.session.commit()
         return True
 
@@ -307,7 +304,10 @@ class MemoryEmbeddingRepository:
         now: datetime | None = None,
     ) -> bool:
         now = now or datetime.now(UTC)
-        record = self.session.get(MemoryEmbedding, claim.memory_id)
+        record = self.session.get(
+            MemoryEmbedding,
+            (claim.memory_id, claim.provider, claim.model, claim.dimensions),
+        )
         if (
             record is None
             or record.status != "processing"
@@ -315,17 +315,15 @@ class MemoryEmbeddingRepository:
         ):
             self.session.rollback()
             return False
-        retry_delay = None
+        delay = None
         if retryable and claim.attempt_count < MAX_ATTEMPTS:
-            retry_delay = RETRY_DELAYS_SECONDS[claim.attempt_count - 1]
-            retry_delay *= random.uniform(0.8, 1.2)
+            delay = RETRY_DELAYS_SECONDS[claim.attempt_count - 1] * random.uniform(
+                0.8, 1.2
+            )
         record.status = "failed"
         record.last_error = error_code[:100]
-        record.next_retry_at = (
-            now + timedelta(seconds=retry_delay) if retry_delay is not None else None
-        )
-        record.claim_token = None
-        record.lease_expires_at = None
+        record.next_retry_at = now + timedelta(seconds=delay) if delay else None
+        record.claim_token = record.lease_expires_at = None
         record.updated_at = now
         self.session.commit()
         return True

@@ -82,6 +82,8 @@ class EmbeddingService:
             return await asyncio.to_thread(self._embed_local, text)
         except EmbeddingConfigurationError:
             raise
+        except EmbeddingProviderError:
+            raise
         except Exception as exc:
             raise EmbeddingProviderError(
                 "Local sentence-transformers embedding failed.",
@@ -135,7 +137,10 @@ class EmbeddingService:
             normalize_embeddings=True,
             convert_to_numpy=True,
         )
-        vector = self._validate_vector(encoded.tolist())
+        vector = self._validate_vector(
+            encoded.tolist(),
+            expected_dimensions=settings.sentence_transformers_dimensions,
+        )
         return EmbeddingResult(
             vector=vector,
             provider="sentence-transformers",

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     sentence_transformers_model: str = Field(
         default="sentence-transformers/all-MiniLM-L6-v2", min_length=1, max_length=200
     )
+    sentence_transformers_dimensions: int = Field(default=384, ge=1, le=65536)
     openai_pricing_version: str = Field(
         default="unconfigured", min_length=1, max_length=80
     )

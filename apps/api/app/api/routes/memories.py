@@ -165,6 +165,7 @@ def correct_memory_enrichment(
         data.clear_overrides,
         commit=False,
     )
+    session.flush()
     MemoryEmbeddingRepository(session).enqueue_for_memory(memory_id)
     session.commit()
     if enrichment is None:

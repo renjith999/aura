@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.models.memory import Memory
 from app.models.memory_enrichment import MemoryEnrichment
+from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
 from app.repositories.memory_enrichment_repository import (
     MemoryEnrichmentRepository,
 )
@@ -31,6 +32,7 @@ class MemoryRepository:
             prompt_version=prompt_version,
             model=model,
         )
+        MemoryEmbeddingRepository(self.session).enqueue_for_memory(memory.id)
         self.session.commit()
         self.session.refresh(memory)
         return memory
@@ -115,16 +117,17 @@ class MemoryRepository:
                 setattr(memory, field, value)
 
             memory.updated_at = utc_now()
+            MemoryEmbeddingRepository(self.session).enqueue_for_memory(memory.id)
 
             self.session.commit()
             self.session.refresh(memory)
 
             return memory
 
+
         except Exception:
             self.session.rollback()
             raise
-
 
     def delete(self, memory: Memory) -> None:
         self.session.delete(memory)

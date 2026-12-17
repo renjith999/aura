@@ -1,3 +1,4 @@
+import asyncio
 import os
 from datetime import datetime
 from decimal import Decimal
@@ -14,6 +15,7 @@ from app.core.database import get_db_session
 from app.main import app
 from app.models.base import Base
 from app.models.memory import Memory
+from app.models.memory_embedding import MemoryEmbedding
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
@@ -83,6 +85,16 @@ def memory_client(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "app.services.memory_enrichment_tasks.POLL_INTERVAL_SECONDS",
         3600.0,
+    )
+
+    async def hold_embedding_worker():
+        await asyncio.Event().wait()
+
+    # API tests verify enqueueing separately and must never poll the app DB.
+    monkeypatch.setattr("app.main.run_memory_embedding_worker", hold_embedding_worker)
+    monkeypatch.setattr(
+        "app.services.memory_embedding_tasks.SessionLocal",
+        test_session,
     )
 
     def override_session():
@@ -388,6 +400,54 @@ def test_enrichment_failure_does_not_fail_memory_creation(
     assert status_response.json()["status"] == "failed"
     assert status_response.json()["attempt_count"] == 1
     assert status_response.json()["last_error"] == "RuntimeError"
+
+
+def test_memory_crud_enqueues_embedding_without_calling_provider(
+    memory_client,
+    monkeypatch,
+):
+    client, _ = memory_client
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    provider_calls = []
+
+    class UnexpectedEmbeddingService:
+        async def embed(self, text):
+            provider_calls.append(text)
+            pytest.fail("CRUD requests must only enqueue embedding work")
+
+    monkeypatch.setattr(
+        "app.services.memory_embedding_tasks.EmbeddingService",
+        UnexpectedEmbeddingService,
+    )
+
+    created = create_memory(client)
+    assert created.status_code == 201
+    memory_id = created.json()["id"]
+    with client.app.state.test_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", settings.openai_embedding_model,
+             settings.openai_embedding_dimensions),
+        )
+        assert record is not None and record.status == "pending"
+        initial_fingerprint = record.source_fingerprint
+
+    updated = client.patch(
+        f"/memories/{memory_id}",
+        json={"title": "Updated title"},
+    )
+    assert updated.status_code == 200
+    with client.app.state.test_session_factory() as session:
+        record = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", settings.openai_embedding_model,
+             settings.openai_embedding_dimensions),
+        )
+        assert record is not None and record.status == "pending"
+        assert record.source_fingerprint != initial_fingerprint
+    assert provider_calls == []
 
 
 def test_list_supports_keyword_category_and_favorite_filters(

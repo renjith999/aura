@@ -23,8 +23,10 @@ async def process_memory_embedding() -> bool:
     if claim is None:
         return False
 
+    service = None
     try:
-        result = await EmbeddingService().embed(claim.input_text)
+        service = EmbeddingService()
+        result = await service.embed(claim.input_text)
         if result.provider != claim.provider or result.model != claim.model:
             _fail(claim, "provider_identity_changed", retryable=False)
             return True
@@ -44,6 +46,15 @@ async def process_memory_embedding() -> bool:
         retryable = bool(getattr(exc, "retryable", False))
         _fail(claim, type(exc).__name__, retryable)
         logger.exception("Embedding attempt failed for memory %s.", claim.memory_id)
+    finally:
+        if service is not None:
+            try:
+                await service.aclose()
+            except Exception:
+                logger.exception(
+                    "Could not close embedding provider client for memory %s.",
+                    claim.memory_id,
+                )
     return True
 
 

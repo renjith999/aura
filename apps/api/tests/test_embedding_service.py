@@ -124,6 +124,26 @@ async def test_openai_client_uses_secret_timeout_and_disables_sdk_retries(
     assert "test-secret-key" not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_embedding_service_closes_only_owned_async_openai_client(monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("test-secret-key"))
+    owned_client = _openai_client()
+    owned_client.close = AsyncMock()
+    constructor = Mock(return_value=owned_client)
+    monkeypatch.setattr("app.services.embedding_service.AsyncOpenAI", constructor)
+
+    service = EmbeddingService()
+    await service.aclose()
+    owned_client.close.assert_awaited_once()
+
+    injected_client = _openai_client()
+    injected_client.close = AsyncMock()
+    injected_service = EmbeddingService(client=injected_client)
+    await injected_service.aclose()
+    injected_client.close.assert_not_awaited()
+
+
 def test_openai_client_requires_api_key_when_not_injected(monkeypatch):
     monkeypatch.setattr(settings, "embedding_provider", "openai")
     monkeypatch.setattr(settings, "openai_api_key", SecretStr(""))

@@ -203,6 +203,7 @@ class MemoryEmbeddingRepository:
         current = _load_source(self.session, record.memory_id)
         if (
             current is None
+            or record.input_version != EMBEDDING_INPUT_VERSION
             or current.source.source_fingerprint != record.source_fingerprint
         ):
             self.enqueue_for_memory(record.memory_id, now)

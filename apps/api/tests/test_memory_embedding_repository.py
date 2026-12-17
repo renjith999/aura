@@ -1,3 +1,5 @@
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -8,7 +10,11 @@ from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
-from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
+from app.repositories.memory_embedding_repository import (
+    LEASE_SECONDS,
+    MAX_ATTEMPTS,
+    MemoryEmbeddingRepository,
+)
 from app.services.embedding_input import build_embedding_input
 
 
@@ -42,6 +48,12 @@ def _add_enrichment(session, memory, status, summary):
             status=status,
         )
     )
+
+
+def _configure_openai(monkeypatch):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
 
 
 def test_create_claim_and_complete_embedding(tmp_path, monkeypatch):
@@ -82,9 +94,7 @@ def test_create_claim_and_complete_embedding(tmp_path, monkeypatch):
 
 
 def test_stale_claim_cannot_replace_vector_after_title_change(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "embedding_provider", "openai")
-    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
-    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    _configure_openai(monkeypatch)
     engine, session = _make_session(tmp_path)
     try:
         memory = _memory(session)
@@ -113,13 +123,41 @@ def test_stale_claim_cannot_replace_vector_after_title_change(tmp_path, monkeypa
         engine.dispose()
 
 
+def test_stale_source_fingerprint_rejects_completion_without_prior_enqueue(
+    tmp_path, monkeypatch
+):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id)
+        session.commit()
+        claim = repository.claim()
+        assert claim is not None
+
+        memory.title = "Changed without enqueue"
+        session.commit()
+        assert not repository.complete(
+            claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
+        assert record.status == "pending"
+        assert record.source_fingerprint != claim.source_fingerprint
+        assert record.vector is None
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
 @pytest.mark.parametrize("status", ["pending", "completed", "failed"])
 def test_manual_summary_takes_precedence_for_all_enrichment_states(
     tmp_path, monkeypatch, status
 ):
-    monkeypatch.setattr(settings, "embedding_provider", "openai")
-    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
-    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    _configure_openai(monkeypatch)
     engine, session = _make_session(tmp_path)
     try:
         memory = _memory(session)
@@ -163,9 +201,7 @@ def test_manual_summary_takes_precedence_for_all_enrichment_states(
 def test_ai_summary_is_only_used_after_completed_enrichment(
     tmp_path, monkeypatch, status, expected_summary
 ):
-    monkeypatch.setattr(settings, "embedding_provider", "openai")
-    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
-    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    _configure_openai(monkeypatch)
     engine, session = _make_session(tmp_path)
     try:
         memory = _memory(session)
@@ -189,9 +225,7 @@ def test_ai_summary_is_only_used_after_completed_enrichment(
 
 
 def test_embedding_strategies_coexist_for_one_memory(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "embedding_provider", "openai")
-    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
-    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    _configure_openai(monkeypatch)
     engine, session = _make_session(tmp_path)
     try:
         memory = _memory(session)
@@ -216,6 +250,188 @@ def test_embedding_strategies_coexist_for_one_memory(tmp_path, monkeypatch):
         previous = next(record for record in records if record.model.endswith("small"))
         assert previous.vector == [0.1, 0.2, 0.3]
         assert previous.status == "completed"
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_retry_schedule_persists_across_sessions(tmp_path, monkeypatch):
+    _configure_openai(monkeypatch)
+    monkeypatch.setattr(
+        "app.repositories.memory_embedding_repository.random.uniform",
+        lambda *_: 1.0,
+    )
+    engine, session = _make_session(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id, now)
+        session.commit()
+        claim = repository.claim(now)
+        assert claim is not None and claim.attempt_count == 1
+        assert repository.fail(claim, "temporary_error", retryable=True, now=now)
+        retry_at = session.get(
+            MemoryEmbedding,
+            (memory.id, "openai", "text-embedding-3-small", 3),
+        ).next_retry_at
+        assert retry_at.replace(tzinfo=UTC) == now + timedelta(seconds=5)
+        session.close()
+
+        with Session(engine, expire_on_commit=False) as restarted_session:
+            restarted_repository = MemoryEmbeddingRepository(restarted_session)
+            assert restarted_repository.claim(now + timedelta(seconds=4)) is None
+            retry_claim = restarted_repository.claim(now + timedelta(seconds=5))
+            assert retry_claim is not None
+            assert retry_claim.attempt_count == 2
+    finally:
+        if session.is_active:
+            session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_expired_lease_is_reclaimed_with_a_new_token(tmp_path, monkeypatch):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id, now)
+        session.commit()
+        first_claim = repository.claim(now)
+        assert first_claim is not None
+
+        reclaimed = repository.claim(now + timedelta(seconds=LEASE_SECONDS))
+        assert reclaimed is not None
+        assert reclaimed.attempt_count == 2
+        assert reclaimed.claim_token != first_claim.claim_token
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_maximum_attempts_end_in_observable_terminal_failure(tmp_path, monkeypatch):
+    _configure_openai(monkeypatch)
+    monkeypatch.setattr(
+        "app.repositories.memory_embedding_repository.random.uniform",
+        lambda *_: 1.0,
+    )
+    engine, session = _make_session(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id, now)
+        session.commit()
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            claim = repository.claim(now)
+            assert claim is not None and claim.attempt_count == attempt
+            assert repository.fail(
+                claim, "provider_unavailable", retryable=True, now=now
+            )
+            record = session.get(
+                MemoryEmbedding,
+                (memory.id, "openai", "text-embedding-3-small", 3),
+            )
+            if attempt < MAX_ATTEMPTS:
+                assert record.next_retry_at is not None
+                now = record.next_retry_at + timedelta(seconds=1)
+            else:
+                assert record.status == "failed"
+                assert record.last_error == "provider_unavailable"
+                assert record.next_retry_at is None
+
+        assert repository.claim(now + timedelta(days=1)) is None
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_replaced_claim_token_rejects_stale_completion_and_failure(
+    tmp_path, monkeypatch
+):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id, now)
+        session.commit()
+        stale_claim = repository.claim(now)
+        assert stale_claim is not None
+        current_claim = repository.claim(now + timedelta(seconds=LEASE_SECONDS))
+        assert current_claim is not None
+
+        assert not repository.complete(
+            stale_claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+        assert not repository.fail(stale_claim, "late_error", retryable=False, now=now)
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
+        assert record.status == "processing"
+        assert record.claim_token == current_claim.claim_token
+        assert record.vector is None
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_stale_canonical_input_version_cannot_be_claimed(tmp_path, monkeypatch):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id, now)
+        session.commit()
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
+        record.input_version = "memory-v0"
+        session.commit()
+
+        assert repository.claim(now) is None
+        assert record.status == "pending"
+        assert record.input_version == "memory-v1"
+        assert record.claim_token is None
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_stale_canonical_input_version_rejects_completion(tmp_path, monkeypatch):
+    _configure_openai(monkeypatch)
+    engine, session = _make_session(tmp_path)
+    try:
+        memory = _memory(session)
+        repository = MemoryEmbeddingRepository(session)
+        repository.enqueue_for_memory(memory.id)
+        session.commit()
+        claim = repository.claim()
+        assert claim is not None
+
+        record = session.get(
+            MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
+        )
+        record.input_version = "memory-v2"
+        session.commit()
+        assert not repository.complete(
+            claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+        assert record.status == "pending"
+        assert record.input_version == "memory-v1"
+        assert record.vector is None
     finally:
         session.close()
         Base.metadata.drop_all(engine)

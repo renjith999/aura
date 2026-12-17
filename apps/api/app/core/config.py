@@ -2,7 +2,14 @@ from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -32,6 +39,14 @@ class Settings(BaseSettings):
         default="sentence-transformers/all-MiniLM-L6-v2", min_length=1, max_length=200
     )
     sentence_transformers_dimensions: int = Field(default=384, ge=1, le=65536)
+    embedding_worker_concurrency: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        validation_alias=AliasChoices(
+            "AURA_EMBEDDING_WORKER_CONCURRENCY", "embedding_worker_concurrency"
+        ),
+    )
     openai_pricing_version: str = Field(
         default="unconfigured", min_length=1, max_length=80
     )

@@ -17,8 +17,9 @@ from alembic.config import Config
 from sqlalchemy import create_engine, delete, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.commands.embedding_backfill import BackfillOptions, run_backfill
 from app.core.config import settings
 from app.models.base import Base
 from app.models.memory import Memory
@@ -152,7 +153,6 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
         for column in inspector.get_columns("memory_enrichments", schema=schema)
     }
     engine.dispose()
-
 
 
 def test_postgres_memory_embedding_vector_migration(postgres_schema):
@@ -513,4 +513,48 @@ def test_postgres_memory_delete_cascades_embedding_strategies(
         )
         assert count_after == 0
 
+    engine.dispose()
+
+
+def test_postgres_embedding_backfill_is_idempotent_across_keyset_batches(
+    postgres_schema, monkeypatch
+):
+    scoped_url, _schema = postgres_schema
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine = create_engine(scoped_url)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    with Session(engine) as session:
+        for index in range(3):
+            session.add(
+                Memory(
+                    title=f"Backfill integration {index}",
+                    content="PostgreSQL backfill should be idempotent.",
+                    category="work",
+                    is_favorite=False,
+                    user_id="user-1",
+                )
+            )
+        session.commit()
+
+    first = run_backfill(
+        BackfillOptions(batch_size=2), session_factory, lambda _line: None
+    )
+    assert first.total_scanned == 3
+    assert first.newly_queued == 3
+    assert first.last_processed_id == first.high_water_id
+
+    repeated = run_backfill(
+        BackfillOptions(batch_size=2), session_factory, lambda _line: None
+    )
+    assert repeated.total_scanned == 3
+    assert repeated.newly_queued == 0
+    assert repeated.already_queued == 3
+    with Session(engine) as session:
+        assert session.query(MemoryEmbedding).count() == 3
     engine.dispose()

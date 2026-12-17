@@ -10,6 +10,15 @@ def test_app_configuration() -> None:
     assert settings.environment == "development"
     assert settings.api_port == 8000
     assert settings.log_level == "INFO"
+    assert settings.embedding_worker_concurrency == 2
+
+
+def test_embedding_worker_concurrency_loads_from_environment(monkeypatch) -> None:
+    monkeypatch.setenv("AURA_EMBEDDING_WORKER_CONCURRENCY", "7")
+
+    configured = Settings(_env_file=None)
+
+    assert configured.embedding_worker_concurrency == 7
 
 
 def test_settings_load_values_from_environment(monkeypatch) -> None:
@@ -43,6 +52,8 @@ def test_settings_load_values_from_environment(monkeypatch) -> None:
         {"web_origin": "localhost:5173"},
         {"web_origin": "http://localhost:99999"},
         {"database_url": "this is not a database url"},
+        {"embedding_worker_concurrency": 0},
+        {"embedding_worker_concurrency": 11},
     ],
 )
 def test_settings_reject_invalid_values(values) -> None:

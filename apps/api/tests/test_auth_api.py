@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -55,6 +56,11 @@ def auth_client(tmp_path, monkeypatch):
         "app.services.memory_enrichment_tasks.POLL_INTERVAL_SECONDS",
         3600.0,
     )
+
+    async def hold_embedding_worker():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("app.main.run_memory_embedding_worker", hold_embedding_worker)
 
     def override_session():
         with test_session() as session:

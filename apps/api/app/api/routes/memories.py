@@ -26,12 +26,18 @@ from app.schemas.memory_enrichment import (
     MemoryEnrichmentCorrection,
     MemoryEnrichmentStatusResponse,
 )
+from app.schemas.memory_similarity import SemanticSearchRequest, SemanticSearchResult
+from app.services.embedding_service import (
+    EmbeddingConfigurationError,
+    EmbeddingProviderError,
+)
 from app.services.memory_enrichment_service import (
     MEMORY_ENRICHMENT_SCHEMA_VERSION,
     MemoryEnrichmentService,
 )
 from app.services.memory_enrichment_tasks import process_memory_enrichment
 from app.services.memory_service import MemoryService
+from app.services.memory_similarity_service import MemorySimilarityService
 
 router = APIRouter(prefix="/memories", tags=["Memories"])
 DbSession = Annotated[Session, Depends(get_db_session)]
@@ -72,6 +78,55 @@ def list_memories(
         offset=offset,
     )
     return [MemoryResponse.model_validate(memory) for memory in memories]
+
+
+@router.post("/search", response_model=list[SemanticSearchResult])
+async def search_memories(
+    data: SemanticSearchRequest,
+    user_id: CurrentUserId,
+) -> list[SemanticSearchResult]:
+    try:
+        hits = await MemorySimilarityService().search(
+            data.query,
+            user_id=user_id,
+            top_k=data.limit,
+            category=data.category.value if data.category is not None else None,
+            tags=data.tags,
+            entities=data.entities,
+            min_importance=data.min_importance,
+        )
+    except EmbeddingProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The embedding provider could not complete the search.",
+        ) from exc
+    except EmbeddingConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Semantic search is not configured.",
+        ) from exc
+
+    results = []
+    for hit in hits:
+        metadata = hit.indexed_metadata
+        results.append(
+            SemanticSearchResult(
+                id=hit.memory.id,
+                title=hit.memory.title,
+                content=hit.memory.content,
+                metadata={
+                    "memory_category": metadata.get("memory_category"),
+                    "category": metadata.get("category"),
+                    "memory_type": metadata.get("memory_type"),
+                    "tags": metadata.get("tags") or [],
+                    "entities": metadata.get("entities") or [],
+                    "importance": metadata.get("importance"),
+                    "is_favorite": metadata.get("is_favorite"),
+                },
+                similarity=hit.similarity,
+            )
+        )
+    return results
 
 
 @router.get("/{memory_id}", response_model=MemoryResponse)

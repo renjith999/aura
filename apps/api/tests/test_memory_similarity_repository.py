@@ -36,7 +36,7 @@ class FakeSession:
 def test_search_converts_distance_to_similarity_and_returns_no_matches_empty():
     first = Memory(id="memory-1", title="Nearest")
     second = Memory(id="memory-2", title="Next")
-    session = FakeSession([(first, 0.0), (second, 0.25)])
+    session = FakeSession([(first, 0.0, {"category": "work"}), (second, 0.25, {})])
     repository = MemorySimilarityRepository(session)
 
     results = repository.search_by_vector(
@@ -51,6 +51,7 @@ def test_search_converts_distance_to_similarity_and_returns_no_matches_empty():
         ("memory-1", 1.0),
         ("memory-2", 0.75),
     ]
+    assert results[0].indexed_metadata == {"category": "work"}
     assert (
         MemorySimilarityRepository(FakeSession()).search_by_vector(
             [1.0, 0.0],

@@ -218,3 +218,35 @@ def test_logout_revokes_session_and_expired_session_is_rejected(auth_client):
         session.commit()
     expired_header = {"Authorization": f"Bearer {second['access_token']}"}
     assert client.get("/memories", headers=expired_header).status_code == 401
+
+
+def test_semantic_search_requires_auth_and_uses_authenticated_user(
+    auth_client, monkeypatch
+):
+    client, _ = auth_client
+    assert client.post("/memories/search", json={"query": "private"}).status_code == 401
+
+    first = register(client).json()
+    second = register(
+        client, email="second@example.com", password="another safe password"
+    ).json()
+    received_user_ids = []
+
+    class SearchService:
+        async def search(self, _query, *, user_id, **_kwargs):
+            received_user_ids.append(user_id)
+            return []
+
+    monkeypatch.setattr(
+        "app.api.routes.memories.MemorySimilarityService", SearchService
+    )
+    for account in (first, second):
+        response = client.post(
+            "/memories/search",
+            headers={"Authorization": f"Bearer {account['access_token']}"},
+            json={"query": "private"},
+        )
+        assert response.status_code == 200
+        assert response.json() == []
+
+    assert received_user_ids == [first["user"]["id"], second["user"]["id"]]

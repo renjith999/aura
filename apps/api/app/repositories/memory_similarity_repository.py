@@ -16,6 +16,7 @@ MAX_SIMILARITY_TOP_K = 100
 class MemorySimilarityHit:
     memory: Memory
     similarity: float
+    indexed_metadata: dict[str, object]
 
 
 def validate_query_vector(
@@ -104,7 +105,11 @@ class MemorySimilarityRepository:
 
         # Ownership is a mandatory SQL predicate before distance ordering and LIMIT.
         statement = (
-            select(Memory, distance.label("cosine_distance"))
+            select(
+                Memory,
+                distance.label("cosine_distance"),
+                MemoryEmbedding.indexed_metadata_json,
+            )
             .join(MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id)
             .where(
                 Memory.user_id == user_id,
@@ -170,6 +175,10 @@ class MemorySimilarityRepository:
         )
         rows = self.session.execute(statement).all()
         return [
-            MemorySimilarityHit(memory=memory, similarity=1.0 - float(distance))
-            for memory, distance in rows
+            MemorySimilarityHit(
+                memory=memory,
+                similarity=1.0 - float(distance),
+                indexed_metadata=metadata or {},
+            )
+            for memory, distance, metadata in rows
         ]

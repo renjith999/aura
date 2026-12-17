@@ -254,6 +254,7 @@ The memory routes require a valid bearer token and scope each read, update, and 
 | -------- | ---------------------------------- | ----------------------------------------------------------------------------------------- |
 | `POST`   | `/memories`                        | Create a memory; returns `201`                                                            |
 | `GET`    | `/memories`                        | List memories; optional `query`, `category`, `is_favorite`, `limit`, and `offset` filters |
+| `POST`   | `/memories/search`                 | Search owned memories by semantic similarity and optional enrichment metadata filters     |
 | `GET`    | `/memories/{memory_id}`            | Retrieve one owned memory                                                                 |
 | `GET`    | `/memories/{memory_id}/enrichment` | Retrieve status, retry details, and effective metadata                                    |
 | `PATCH`  | `/memories/{memory_id}/enrichment` | Correct supported enrichment metadata fields                                              |
@@ -278,7 +279,7 @@ curl -X POST http://localhost:8000/auth/register \
 ```
 
 List/search example: `GET /memories?query=project&category=work&is_favorite=false`. Search is a deterministic case-insensitive text match across title and content; results are ordered by newest creation time, then stable ID. Unknown and non-owned IDs return the same `404` response.
-The memory API stores the submitted text as-is and uses deterministic case-insensitive keyword matching across title and content. It does not currently use embeddings, semantic search, or RAG. See [architecture](../../docs/architecture.md), [database schema](../../docs/database.md), and [operations](../../docs/operations.md) for system boundaries, storage choices, and worker operations.
+Semantic search uses `POST /memories/search` with the same bearer authentication. The signed-in user's identity is taken from the token; callers cannot select another user. The request accepts `query` (1–2000 characters), `limit` (1–100, default 10), and optional `category`, `tags`, `entities`, and `min_importance` filters. Category uses the effective enrichment category; every requested tag must match, and any requested entity name may match. Results are an array containing the memory ID, title, original content, selected indexed metadata, and cosine similarity (0–1). No matches return `[]`. A provider failure returns `502`; missing embedding configuration returns `503`. The existing `GET /memories?query=...` remains a deterministic case-insensitive keyword search across title and content. See [architecture](../../docs/architecture.md), [database schema](../../docs/database.md), and [operations](../../docs/operations.md) for system boundaries, storage choices, and worker operations.
 
 ## Memory enrichment worker
 
@@ -437,3 +438,13 @@ before AURA-61, checks the existing-row generation backfill, usage constraints,
 foreign-key deletion behavior and downgrade. The concurrency scenario uses two
 independent PostgreSQL sessions competing to claim one pending job. Both tests skip
 when the disposable database URL is not configured.
+
+
+Semantic search request example:
+
+```bash
+curl -X POST http://localhost:8000/memories/search \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <access-token>' \
+  -d '{"query":"database migration decisions","limit":10,"category":"work","tags":["postgresql"],"entities":["PostgreSQL"],"min_importance":3}'
+```

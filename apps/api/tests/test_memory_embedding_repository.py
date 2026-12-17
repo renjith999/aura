@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -8,6 +9,7 @@ from app.models.memory_embedding import MemoryEmbedding
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
 from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
+from app.services.embedding_input import build_embedding_input
 
 
 def _make_session(tmp_path):
@@ -21,6 +23,25 @@ def _memory(session):
     session.add(memory)
     session.commit()
     return memory
+
+
+def _add_enrichment(session, memory, status, summary):
+    session.add(
+        MemoryEnrichment(
+            memory_id=memory.id,
+            summary=summary,
+            category=None,
+            memory_type=None,
+            tags=[],
+            entities=[],
+            importance=None,
+            schema_version="1",
+            prompt_version="1",
+            model="test",
+            source_content_hash="a" * 64,
+            status=status,
+        )
+    )
 
 
 def test_create_claim_and_complete_embedding(tmp_path, monkeypatch):
@@ -39,6 +60,9 @@ def test_create_claim_and_complete_embedding(tmp_path, monkeypatch):
         assert claim.provider == "openai"
         assert claim.dimensions == 3
         assert "Title" in claim.input_text
+        assert "Content" in claim.input_text
+        assert "Summary:" not in claim.input_text
+        assert memory.content == "Content"
 
         assert repository.complete(
             claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
@@ -89,29 +113,17 @@ def test_stale_claim_cannot_replace_vector_after_title_change(tmp_path, monkeypa
         engine.dispose()
 
 
-def test_manual_summary_is_used_while_enrichment_is_pending(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["pending", "completed", "failed"])
+def test_manual_summary_takes_precedence_for_all_enrichment_states(
+    tmp_path, monkeypatch, status
+):
     monkeypatch.setattr(settings, "embedding_provider", "openai")
     monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
     monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
     engine, session = _make_session(tmp_path)
     try:
         memory = _memory(session)
-        session.add(
-            MemoryEnrichment(
-                memory_id=memory.id,
-                summary=None,
-                category=None,
-                memory_type=None,
-                tags=[],
-                entities=[],
-                importance=None,
-                schema_version="1",
-                prompt_version="1",
-                model="test",
-                source_content_hash="a" * 64,
-                status="pending",
-            )
-        )
+        _add_enrichment(session, memory, status, "AI summary")
         session.add(
             MemoryEnrichmentOverride(
                 memory_id=memory.id,
@@ -123,12 +135,53 @@ def test_manual_summary_is_used_while_enrichment_is_pending(tmp_path, monkeypatc
         repository = MemoryEmbeddingRepository(session)
         repository.enqueue_for_memory(memory.id)
         session.commit()
+        claim = repository.claim()
+        assert claim is not None
         record = session.get(
             MemoryEmbedding, (memory.id, "openai", "text-embedding-3-small", 3)
         )
         assert record is not None
-        assert "User summary" in repository.claim().input_text
+        assert "User summary" in claim.input_text
+        assert "AI summary" not in claim.input_text
+        assert (
+            claim.source_fingerprint
+            == build_embedding_input(
+                memory.title, memory.content, "User summary"
+            ).source_fingerprint
+        )
         assert not hasattr(record, "input_text")
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_summary"),
+    [("pending", False), ("completed", True), ("failed", False)],
+)
+def test_ai_summary_is_only_used_after_completed_enrichment(
+    tmp_path, monkeypatch, status, expected_summary
+):
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "text-embedding-3-small")
+    monkeypatch.setattr(settings, "openai_embedding_dimensions", 3)
+    engine, session = _make_session(tmp_path)
+    try:
+        memory = _memory(session)
+        _add_enrichment(session, memory, status, "Generated AI summary")
+        session.commit()
+
+        repository = MemoryEmbeddingRepository(session)
+        assert repository.enqueue_for_memory(memory.id)
+        session.commit()
+        claim = repository.claim()
+
+        assert claim is not None
+        assert (
+            "Summary:\nGenerated AI summary" in claim.input_text
+        ) is expected_summary
+        assert memory.content == "Content"
     finally:
         session.close()
         Base.metadata.drop_all(engine)

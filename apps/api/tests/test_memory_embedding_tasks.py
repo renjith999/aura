@@ -2,13 +2,14 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.models.base import Base
 from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
+from app.models.memory_embedding_attempt import MemoryEmbeddingAttempt
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
 from app.repositories.memory_embedding_repository import (
@@ -24,6 +25,11 @@ def embedding_task_session_factory(tmp_path, monkeypatch):
     engine = create_engine(
         f"sqlite:///{tmp_path / 'memory-embedding-tasks.db'}",
         connect_args={"check_same_thread": False},
+    )
+    event.listen(
+        engine,
+        "connect",
+        lambda connection, _record: connection.execute("PRAGMA foreign_keys=ON"),
     )
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(
@@ -171,11 +177,16 @@ async def test_worker_uses_effective_enrichment_fallback_and_persists_result(
 async def test_provider_failure_is_persisted_without_changing_memory_or_masking_error(
     embedding_task_session_factory,
     monkeypatch,
+    caplog,
 ):
     memory_id = create_embedding_job(embedding_task_session_factory)
     captured = install_embedding_service(
         monkeypatch,
-        failure=EmbeddingProviderError("provider unavailable", retryable=True),
+        failure=EmbeddingProviderError(
+            "provider unavailable; private source and api-secret",
+            retryable=True,
+            request_id="req-provider-failure",
+        ),
         close_failure=RuntimeError("client close failed"),
     )
 
@@ -191,8 +202,221 @@ async def test_provider_failure_is_persisted_without_changing_memory_or_masking_
         assert record is not None and record.status == "failed"
         assert record.last_error == "EmbeddingProviderError"
         assert record.next_retry_at is not None
+        attempt = (
+            session.query(MemoryEmbeddingAttempt).filter_by(memory_id=memory_id).one()
+        )
+        assert attempt.provider_outcome == "failed"
+        assert attempt.request_id == "req-provider-failure"
+        assert attempt.input_tokens is None
+        assert attempt.total_tokens is None
+        assert attempt.estimated_cost is None
         assert memory is not None
         assert memory.content == "Original memory content stays unchanged."
+    assert "private source" not in caplog.text
+    assert "api-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_attempt_records_usage_cost_snapshot_and_never_source_text(
+    embedding_task_session_factory, monkeypatch
+):
+    from decimal import Decimal
+
+    from app.core.config import OpenAIEmbeddingPricing
+
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    monkeypatch.setattr(
+        settings,
+        "openai_embedding_model_pricing",
+        {"text-embedding-3-small": OpenAIEmbeddingPricing(input_per_million="1.25")},
+    )
+    monkeypatch.setattr(settings, "openai_embedding_pricing_version", "embed-v7")
+
+    class SuccessfulService:
+        async def embed(self, text):
+            assert "Original memory content stays unchanged." in text
+            return EmbeddingResult(
+                vector=[0.1, 0.2, 0.3],
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                input_tokens=800,
+                total_tokens=800,
+                request_id="req-usage-test",
+            )
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(tasks, "EmbeddingService", SuccessfulService)
+    assert await tasks.process_memory_embedding()
+
+    with embedding_task_session_factory() as session:
+        attempt = (
+            session.query(MemoryEmbeddingAttempt).filter_by(memory_id=memory_id).one()
+        )
+        assert attempt.provider_outcome == "succeeded"
+        assert attempt.indexing_outcome == "indexed"
+        assert attempt.input_tokens == attempt.total_tokens == 800
+        assert attempt.request_id == "req-usage-test"
+        assert attempt.pricing_version == "embed-v7"
+        assert attempt.input_rate_per_million == Decimal("1.25")
+        assert attempt.estimated_cost == Decimal("0.001000000000")
+        assert attempt.actual_billed_cost is None
+        assert not hasattr(attempt, "source_text")
+        assert "Original memory content" not in repr(attempt)
+
+
+@pytest.mark.asyncio
+async def test_local_embedding_attempt_has_not_applicable_usage_and_null_cost(
+    embedding_task_session_factory, monkeypatch
+):
+    monkeypatch.setattr(settings, "embedding_provider", "sentence-transformers")
+    monkeypatch.setattr(settings, "sentence_transformers_model", "local-test")
+    monkeypatch.setattr(settings, "sentence_transformers_dimensions", 3)
+    memory_id = create_embedding_job(embedding_task_session_factory)
+
+    class LocalService:
+        async def embed(self, _text):
+            return EmbeddingResult(
+                vector=[0.1, 0.2, 0.3],
+                provider="sentence-transformers",
+                model="local-test",
+                dimensions=3,
+            )
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(tasks, "EmbeddingService", LocalService)
+    assert await tasks.process_memory_embedding()
+    with embedding_task_session_factory() as session:
+        attempt = (
+            session.query(MemoryEmbeddingAttempt).filter_by(memory_id=memory_id).one()
+        )
+        assert attempt.provider_outcome == "succeeded"
+        assert attempt.input_tokens is None
+        assert attempt.total_tokens is None
+        assert attempt.estimated_cost is None
+        assert attempt.pricing_version is None
+
+
+@pytest.mark.asyncio
+async def test_provider_success_with_invalid_vector_keeps_usage_but_fails_indexing(
+    embedding_task_session_factory, monkeypatch
+):
+    from decimal import Decimal
+
+    from app.core.config import OpenAIEmbeddingPricing
+
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    monkeypatch.setattr(
+        settings,
+        "openai_embedding_model_pricing",
+        {"text-embedding-3-small": OpenAIEmbeddingPricing(input_per_million="2")},
+    )
+    monkeypatch.setattr(settings, "openai_embedding_pricing_version", "rates-v3")
+
+    class InvalidVectorService:
+        async def embed(self, _text):
+            raise EmbeddingProviderError(
+                "invalid vector",
+                provider_succeeded=True,
+                returned_model="text-embedding-3-small",
+                input_tokens=500,
+                total_tokens=500,
+                dimensions=3,
+                request_id="req-invalid-vector",
+            )
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(tasks, "EmbeddingService", InvalidVectorService)
+    assert await tasks.process_memory_embedding()
+
+    with embedding_task_session_factory() as session:
+        attempt = (
+            session.query(MemoryEmbeddingAttempt).filter_by(memory_id=memory_id).one()
+        )
+        assert attempt.provider_outcome == "succeeded"
+        assert attempt.indexing_outcome == "failed"
+        assert attempt.input_tokens == attempt.total_tokens == 500
+        assert attempt.request_id == "req-invalid-vector"
+        assert attempt.pricing_version == "rates-v3"
+        assert attempt.estimated_cost == Decimal("0.001000000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lease_action", ["reclaim", "final_maintenance"])
+async def test_late_provider_response_updates_audit_without_restoring_claim(
+    embedding_task_session_factory, monkeypatch, lease_action
+):
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    late_claim = None
+
+    class DelayedResponseService:
+        async def embed(self, _text):
+            nonlocal late_claim
+            with embedding_task_session_factory() as session:
+                row = session.get(
+                    MemoryEmbedding,
+                    (memory_id, "openai", "text-embedding-3-small", 3),
+                )
+                assert row is not None
+                if lease_action == "final_maintenance":
+                    row.attempt_count = 3
+                row.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+                session.commit()
+
+            with embedding_task_session_factory() as session:
+                repository = MemoryEmbeddingRepository(session)
+                if lease_action == "reclaim":
+                    late_claim = repository.claim()
+                    assert late_claim is not None
+                else:
+                    assert repository.fail_expired_final_attempts() == 1
+
+            return EmbeddingResult(
+                vector=[0.1, 0.2, 0.3],
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                input_tokens=15,
+                total_tokens=15,
+                request_id="req-late-response",
+            )
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(tasks, "EmbeddingService", DelayedResponseService)
+    assert await tasks.process_memory_embedding()
+
+    with embedding_task_session_factory() as session:
+        row = session.get(
+            MemoryEmbedding,
+            (memory_id, "openai", "text-embedding-3-small", 3),
+        )
+        attempts = (
+            session.query(MemoryEmbeddingAttempt)
+            .filter_by(memory_id=memory_id)
+            .order_by(MemoryEmbeddingAttempt.attempt_number)
+            .all()
+        )
+        old_attempt = attempts[0]
+        assert old_attempt.provider_outcome == "succeeded"
+        assert old_attempt.input_tokens == old_attempt.total_tokens == 15
+        assert old_attempt.request_id == "req-late-response"
+        assert old_attempt.indexing_outcome == "unknown"
+        assert row is not None and row.vector is None
+        if lease_action == "reclaim":
+            assert row.status == "processing"
+            assert row.claim_token == late_claim.claim_token
+            assert len(attempts) == 2
+        else:
+            assert row.status == "failed"
+            assert row.claim_token is None
 
 
 @pytest.mark.asyncio
@@ -230,6 +454,30 @@ async def test_retry_job_survives_worker_invocations_and_uses_persisted_schedule
         )
         assert record is not None and record.status == "completed"
         assert record.attempt_count == 2
+        attempts = (
+            session.query(MemoryEmbeddingAttempt)
+            .filter_by(memory_id=memory_id)
+            .order_by(MemoryEmbeddingAttempt.attempt_number)
+            .all()
+        )
+        assert attempts[0].provider_outcome == "failed"
+        assert attempts[0].indexing_outcome == "failed"
+        assert attempts[0].input_tokens is None
+        assert attempts[1].indexing_outcome == "indexed"
+
+
+def test_attempt_audit_survives_memory_deletion(embedding_task_session_factory):
+    memory_id = create_embedding_job(embedding_task_session_factory)
+    with embedding_task_session_factory() as session:
+        claim = MemoryEmbeddingRepository(session).claim()
+        assert claim is not None and claim.memory_id == memory_id
+    with embedding_task_session_factory() as session:
+        session.delete(session.get(Memory, memory_id))
+        session.commit()
+    with embedding_task_session_factory() as session:
+        attempt = session.query(MemoryEmbeddingAttempt).one()
+        assert attempt.memory_id is None
+        assert attempt.claim_token == claim.claim_token
 
 
 @pytest.mark.asyncio
@@ -391,6 +639,16 @@ async def test_cancellation_closes_client_and_expired_lease_is_reclaimed(
         )
         assert record is not None and record.status == "completed"
         assert record.attempt_count == 2
+        attempts = (
+            session.query(MemoryEmbeddingAttempt)
+            .filter_by(memory_id=memory_id)
+            .order_by(MemoryEmbeddingAttempt.attempt_number)
+            .all()
+        )
+        assert attempts[0].provider_outcome == "unknown"
+        assert attempts[0].indexing_outcome == "unknown"
+        assert attempts[0].input_tokens is None
+        assert attempts[1].indexing_outcome == "indexed"
 
 
 @pytest.mark.asyncio

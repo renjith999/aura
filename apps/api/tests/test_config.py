@@ -27,6 +27,11 @@ def test_settings_load_values_from_environment(monkeypatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "sqlite:///./configured.db")
     monkeypatch.setenv("LOG_LEVEL", "warning")
     monkeypatch.setenv("OPENAI_PRICING_VERSION", "pricing-test-v1")
+    monkeypatch.setenv("OPENAI_EMBEDDING_PRICING_VERSION", "embedding-test-v2")
+    monkeypatch.setenv(
+        "OPENAI_EMBEDDING_MODEL_PRICING",
+        '{"text-embedding-3-small":{"input_per_million":"0.02"}}',
+    )
     monkeypatch.setenv(
         "OPENAI_MODEL_PRICING",
         '{"gpt-5-mini":{"input_per_million":"1.25","output_per_million":"4.5"}}',
@@ -41,6 +46,15 @@ def test_settings_load_values_from_environment(monkeypatch) -> None:
     assert configured.openai_pricing_version == "pricing-test-v1"
     assert str(configured.openai_model_pricing["gpt-5-mini"].input_per_million) == (
         "1.25"
+    )
+    assert configured.openai_embedding_pricing_version == "embedding-test-v2"
+    assert (
+        str(
+            configured.openai_embedding_model_pricing[
+                "text-embedding-3-small"
+            ].input_per_million
+        )
+        == "0.02"
     )
 
 

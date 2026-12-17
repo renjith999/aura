@@ -1,6 +1,7 @@
 from app.models.chat_usage import ChatUsageWindow
 from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
+from app.models.memory_embedding_attempt import MemoryEmbeddingAttempt
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
@@ -13,6 +14,7 @@ __all__ = [
     "MemoryEnrichmentAttempt",
     "MemoryEnrichmentOverride",
     "MemoryEmbedding",
+    "MemoryEmbeddingAttempt",
     "User",
     "UserSession",
 ]

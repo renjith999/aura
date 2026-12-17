@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.models.base import Base
 from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
+from app.models.memory_embedding_attempt import MemoryEmbeddingAttempt
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
 from app.repositories.memory_embedding_repository import (
@@ -90,6 +91,16 @@ def test_create_claim_and_complete_embedding(tmp_path, monkeypatch):
         assert record.vector == [0.1, 0.2, 0.3]
         assert not repository.enqueue_for_memory(memory.id)
         session.commit()
+
+        assert not repository.complete(
+            claim, [0.1, 0.2, 0.3], "openai", "text-embedding-3-small", 3
+        )
+        attempt = (
+            session.query(MemoryEmbeddingAttempt)
+            .filter_by(claim_token=claim.claim_token)
+            .one()
+        )
+        assert attempt.indexing_outcome == "indexed"
     finally:
         session.close()
         Base.metadata.drop_all(engine)

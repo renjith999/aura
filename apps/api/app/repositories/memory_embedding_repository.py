@@ -3,12 +3,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.memory import Memory
 from app.models.memory_embedding import MemoryEmbedding
+from app.models.memory_embedding_attempt import MemoryEmbeddingAttempt
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_override import MemoryEnrichmentOverride
 from app.services.embedding_input import (
@@ -287,6 +288,7 @@ class MemoryEmbeddingRepository:
         if record is None:
             self.session.rollback()
             return None
+        expired_token = record.claim_token if record.status == "processing" else None
         current = _load_source(self.session, record.memory_id)
         if (
             current is None
@@ -315,21 +317,173 @@ class MemoryEmbeddingRepository:
             source_fingerprint=record.source_fingerprint,
             input_text=current.source.text,
         )
+        if expired_token:
+            self._mark_attempt_lease_expired(expired_token, now)
+        self.session.add(
+            MemoryEmbeddingAttempt(
+                memory_id=record.memory_id,
+                claim_token=token,
+                attempt_number=record.attempt_count,
+                provider=record.provider,
+                requested_model=record.model,
+                dimensions=record.dimensions,
+                source_fingerprint=record.source_fingerprint,
+                input_version=record.input_version,
+                started_at=now,
+                recorded_at=now,
+            )
+        )
         self.session.commit()
         return claim
+
+    def record_provider_result(self, claim, result, cost_estimate=None) -> bool:
+        no_response_metadata = and_(
+            MemoryEmbeddingAttempt.provider_outcome == "unknown",
+            MemoryEmbeddingAttempt.response_received_at.is_(None),
+            MemoryEmbeddingAttempt.returned_model.is_(None),
+            MemoryEmbeddingAttempt.input_tokens.is_(None),
+            MemoryEmbeddingAttempt.total_tokens.is_(None),
+            MemoryEmbeddingAttempt.request_id.is_(None),
+        )
+        eligible_attempt = or_(
+            MemoryEmbeddingAttempt.provider_outcome == "started",
+            no_response_metadata,
+        )
+        values = {
+            "provider_outcome": "succeeded",
+            "returned_model": result.model,
+            "dimensions": result.dimensions,
+            "input_tokens": result.input_tokens,
+            "total_tokens": result.total_tokens,
+            "request_id": result.request_id,
+            "response_received_at": datetime.now(UTC),
+            "recorded_at": datetime.now(UTC),
+        }
+        if cost_estimate is not None:
+            values.update(
+                estimated_cost=cost_estimate.amount,
+                currency=cost_estimate.currency,
+                pricing_version=cost_estimate.pricing_version,
+                input_rate_per_million=cost_estimate.input_per_million,
+            )
+        result_update = self.session.execute(
+            update(MemoryEmbeddingAttempt)
+            .where(
+                MemoryEmbeddingAttempt.claim_token == claim.claim_token,
+                eligible_attempt,
+            )
+            .values(**values)
+        )
+        self.session.commit()
+        return result_update.rowcount == 1
+
+    def record_provider_failure(
+        self,
+        claim,
+        error_code,
+        request_id=None,
+        outcome="failed",
+        provider_succeeded=False,
+        returned_model=None,
+        dimensions=None,
+        input_tokens=None,
+        total_tokens=None,
+        cost_estimate=None,
+    ) -> None:
+        no_response_metadata = and_(
+            MemoryEmbeddingAttempt.provider_outcome == "unknown",
+            MemoryEmbeddingAttempt.response_received_at.is_(None),
+            MemoryEmbeddingAttempt.returned_model.is_(None),
+            MemoryEmbeddingAttempt.input_tokens.is_(None),
+            MemoryEmbeddingAttempt.total_tokens.is_(None),
+            MemoryEmbeddingAttempt.request_id.is_(None),
+        )
+        self.session.execute(
+            update(MemoryEmbeddingAttempt)
+            .where(
+                MemoryEmbeddingAttempt.claim_token == claim.claim_token,
+                or_(
+                    MemoryEmbeddingAttempt.provider_outcome == "started",
+                    no_response_metadata,
+                ),
+            )
+            .values(
+                provider_outcome=("succeeded" if provider_succeeded else outcome),
+                error_code=error_code[:100],
+                request_id=request_id,
+                returned_model=returned_model,
+                dimensions=(
+                    dimensions
+                    if dimensions is not None
+                    else MemoryEmbeddingAttempt.dimensions
+                ),
+                input_tokens=input_tokens,
+                total_tokens=total_tokens,
+                response_received_at=(
+                    datetime.now(UTC) if provider_succeeded else None
+                ),
+                estimated_cost=(cost_estimate.amount if cost_estimate else None),
+                currency=(cost_estimate.currency if cost_estimate else None),
+                pricing_version=(
+                    cost_estimate.pricing_version if cost_estimate else None
+                ),
+                input_rate_per_million=(
+                    cost_estimate.input_per_million if cost_estimate else None
+                ),
+                recorded_at=datetime.now(UTC),
+            )
+        )
+        self.session.commit()
+
+    def _mark_attempt_lease_expired(self, claim_token: str, now: datetime) -> None:
+        self.session.execute(
+            update(MemoryEmbeddingAttempt)
+            .where(MemoryEmbeddingAttempt.claim_token == claim_token)
+            .values(
+                provider_outcome=case(
+                    (
+                        MemoryEmbeddingAttempt.provider_outcome == "started",
+                        "unknown",
+                    ),
+                    else_=MemoryEmbeddingAttempt.provider_outcome,
+                ),
+                indexing_outcome=case(
+                    (
+                        MemoryEmbeddingAttempt.indexing_outcome == "pending",
+                        "unknown",
+                    ),
+                    else_=MemoryEmbeddingAttempt.indexing_outcome,
+                ),
+                recorded_at=now,
+            )
+        )
 
     def fail_expired_final_attempts(self, now: datetime | None = None) -> int:
         now = now or datetime.now(UTC)
         records = list(
             self.session.scalars(
-                select(MemoryEmbedding).where(
+                select(MemoryEmbedding)
+                .where(
                     MemoryEmbedding.status == "processing",
                     MemoryEmbedding.attempt_count >= MAX_ATTEMPTS,
                     MemoryEmbedding.lease_expires_at <= now,
                 )
+                .with_for_update(skip_locked=True)
             )
         )
         for record in records:
+            self._mark_attempt_lease_expired(record.claim_token, now)
+            self.session.execute(
+                update(MemoryEmbeddingAttempt)
+                .where(
+                    MemoryEmbeddingAttempt.claim_token == record.claim_token,
+                    or_(
+                        MemoryEmbeddingAttempt.provider_outcome == "unknown",
+                        MemoryEmbeddingAttempt.indexing_outcome == "unknown",
+                    ),
+                )
+                .values(error_code="worker_lease_expired", recorded_at=now)
+            )
             record.status = "failed"
             record.last_error = "worker_lease_expired"
             record.next_retry_at = record.lease_expires_at = record.claim_token = None
@@ -348,7 +502,16 @@ class MemoryEmbeddingRepository:
     ) -> bool:
         now = now or datetime.now(UTC)
         key = (claim.memory_id, claim.provider, claim.model, claim.dimensions)
-        record = self.session.get(MemoryEmbedding, key)
+        record = self.session.scalar(
+            select(MemoryEmbedding)
+            .where(
+                MemoryEmbedding.memory_id == key[0],
+                MemoryEmbedding.provider == key[1],
+                MemoryEmbedding.model == key[2],
+                MemoryEmbedding.dimensions == key[3],
+            )
+            .with_for_update()
+        )
         current = _load_source(self.session, claim.memory_id)
         if (
             record is None
@@ -361,6 +524,14 @@ class MemoryEmbeddingRepository:
             or (provider, model, dimensions)
             != (claim.provider, claim.model, claim.dimensions)
         ):
+            self.session.execute(
+                update(MemoryEmbeddingAttempt)
+                .where(
+                    MemoryEmbeddingAttempt.claim_token == claim.claim_token,
+                    MemoryEmbeddingAttempt.indexing_outcome == "pending",
+                )
+                .values(indexing_outcome="stale", recorded_at=now)
+            )
             if (
                 record is not None
                 and record.claim_token == claim.claim_token
@@ -369,7 +540,7 @@ class MemoryEmbeddingRepository:
                 self.enqueue_for_memory(claim.memory_id, now)
                 self.session.commit()
             else:
-                self.session.rollback()
+                self.session.commit()
             return False
         record.vector = vector
         record.indexed_source_fingerprint = claim.source_fingerprint
@@ -381,6 +552,17 @@ class MemoryEmbeddingRepository:
         record.indexed_at = record.updated_at = now
         record.claim_token = record.lease_expires_at = record.next_retry_at = None
         record.last_error = None
+        attempt_update = self.session.execute(
+            update(MemoryEmbeddingAttempt)
+            .where(
+                MemoryEmbeddingAttempt.claim_token == claim.claim_token,
+                MemoryEmbeddingAttempt.indexing_outcome == "pending",
+            )
+            .values(indexing_outcome="indexed", recorded_at=now)
+        )
+        if attempt_update.rowcount != 1:
+            self.session.rollback()
+            return False
         self.session.commit()
         return True
 
@@ -392,9 +574,15 @@ class MemoryEmbeddingRepository:
         now: datetime | None = None,
     ) -> bool:
         now = now or datetime.now(UTC)
-        record = self.session.get(
-            MemoryEmbedding,
-            (claim.memory_id, claim.provider, claim.model, claim.dimensions),
+        record = self.session.scalar(
+            select(MemoryEmbedding)
+            .where(
+                MemoryEmbedding.memory_id == claim.memory_id,
+                MemoryEmbedding.provider == claim.provider,
+                MemoryEmbedding.model == claim.model,
+                MemoryEmbedding.dimensions == claim.dimensions,
+            )
+            .with_for_update()
         )
         if (
             record is None
@@ -403,6 +591,25 @@ class MemoryEmbeddingRepository:
         ):
             self.session.rollback()
             return False
+        self.session.execute(
+            update(MemoryEmbeddingAttempt)
+            .where(
+                MemoryEmbeddingAttempt.claim_token == claim.claim_token,
+                MemoryEmbeddingAttempt.indexing_outcome == "pending",
+            )
+            .values(
+                provider_outcome=case(
+                    (
+                        MemoryEmbeddingAttempt.provider_outcome == "started",
+                        "failed",
+                    ),
+                    else_=MemoryEmbeddingAttempt.provider_outcome,
+                ),
+                indexing_outcome="failed",
+                error_code=error_code[:100],
+                recorded_at=now,
+            )
+        )
         delay = None
         if retryable and claim.attempt_count < MAX_ATTEMPTS:
             delay = RETRY_DELAYS_SECONDS[claim.attempt_count - 1] * random.uniform(

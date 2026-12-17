@@ -106,3 +106,10 @@ Use the isolated migration test instructions in [the API guide](../apps/api/READ
 - Manual overrides are separate from AI fields and are overlaid by the response layer. They do not modify `memories.content`.
 - Deleting a memory cascades its current enrichment and override rows. Attempt rows remain and their `memory_id` becomes null.
 - Schema checks are defined both by models/migrations and exercised by SQLite and disposable PostgreSQL tests. PostgreSQL-specific claim/concurrency and migration contract tests skip if their dedicated test URL is not configured.
+
+Embedding request history is stored separately in `memory_embedding_attempts`, keyed
+uniquely by the worker claim token. Each row separates provider outcome from indexing
+outcome and snapshots embedding-specific pricing rates/version. The memory foreign key
+uses `ON DELETE SET NULL`, preserving audit data after memory deletion. Source text,
+vectors, secrets and provider response bodies are not stored. Unknown tokens and costs
+remain null; estimated cost and actual billed cost are separate fields.

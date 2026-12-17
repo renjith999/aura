@@ -213,6 +213,7 @@ Settings are loaded from environment variables or `apps/api/.env`; environment v
 | `OPENAI_EMBEDDING_DIMENSIONS` | `1536` | OpenAI vector size; validate against the selected model. |
 | `SENTENCE_TRANSFORMERS_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local model; defaults to 384 dimensions. |
 | `SENTENCE_TRANSFORMERS_DIMENSIONS` | `384` | Required configured vector size for the selected local model; provider output must match. |
+| `AURA_EMBEDDING_WORKER_CONCURRENCY` | `2` | Embedding jobs processed concurrently per API process; must be between 1 and 10. |
 | `OPENAI_API_KEY`                                                                                                                                                                                                               | Empty                   | Optional at startup; required for `/chat` and provider-backed memory enrichment |
 | `OPENAI_PRICING_VERSION`                                                                                                                                                                                                       | `unconfigured`          | Version label copied into each enrichment attempt record                        |
 | `OPENAI_MODEL_PRICING`                                                                                                                                                                                                         | `{}`                    | JSON model-to-rate map; unset rates leave cost estimates unavailable            |
@@ -356,6 +357,55 @@ fingerprint are checked before saving results. Changed inputs invalidate the cla
 the old successful vector remains stored until a newer result is accepted. The API
 worker synchronizes existing memories at startup to backfill missing inputs and
 refresh them after source-format or provider changes.
+
+### Resumable embedding backfill
+
+Run the enqueue-only backfill from the repository root. `--directory apps/api`
+ensures the API's `.env` file is loaded; configure provider, model, and dimensions
+to match the API workers:
+
+```powershell
+$env:EMBEDDING_PROVIDER = "openai"
+$env:OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
+$env:OPENAI_EMBEDDING_DIMENSIONS = "1536"
+uv run --directory apps/api --project . python -m app.commands.embedding_backfill --dry-run
+uv run --directory apps/api --project . python -m app.commands.embedding_backfill --batch-size 100
+```
+
+The default batch size is 100 memories per transaction; accepted values are 1 to
+1000. The command captures a high-water memory ID at startup and pages by ordered
+memory ID. Each batch commits independently. It reports scanned rows, candidates,
+newly queued work, already-current vectors, existing queued work, terminal failures,
+per-memory errors, and the last processed and resume cursors. A run with per-memory
+errors exits nonzero after safely processing other records.
+
+Dry-run performs candidate inspection in read-only transactions on PostgreSQL. It
+does not enqueue jobs, change embedding rows, or initialize/call an embedding
+provider. Use the reported `resume_after_id` to continue after interruption:
+
+```powershell
+uv run --directory apps/api --project . python -m app.commands.embedding_backfill `
+  --batch-size 100 --after-id <resume_after_id>
+```
+
+`--after-id` is an exclusive UUID cursor. When a batch contains per-memory errors,
+the resume cursor points before that batch so it will be retried; successful rows in
+that batch are safe to revisit. Repeated runs are idempotent. The configured
+provider/model/dimensions determine the strategy identity; configure API workers
+with the same target strategy before running the backfill. Changing model or
+dimensions creates a separate strategy row and retains the previous vector until a
+replacement succeeds.
+
+Terminal failures are counted and left unchanged by default. Add `--retry-failed`
+to explicitly requeue terminal failures for the configured strategy; the previous
+successful vector and its indexed fingerprint are retained. Retryable failures with
+a scheduled retry remain owned by the existing worker retry schedule.
+
+The command only enqueues work. The existing background worker makes provider
+calls, applies retries, and persists vectors asynchronously. `--batch-size` limits
+database work per transaction. Set `AURA_EMBEDDING_WORKER_CONCURRENCY` to control
+the number of embedding jobs processed concurrently by each API process (1–10,
+default 2). Total concurrency scales with the number of API processes.
 
 ## Python checks
 

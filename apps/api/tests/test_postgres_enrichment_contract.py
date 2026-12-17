@@ -14,7 +14,8 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, delete, inspect, text
+from pgvector.psycopg import register_vector
+from sqlalchemy import create_engine, delete, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -28,6 +29,8 @@ from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
 from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
 from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
+from app.repositories.memory_similarity_repository import MemorySimilarityRepository
+from app.services.embedding_input import EMBEDDING_INPUT_VERSION
 
 API_ROOT = Path(__file__).parents[1]
 PRE_USAGE_REVISION = "b59a14d6e320"
@@ -59,6 +62,21 @@ def postgres_schema(monkeypatch):
         with admin_engine.begin() as connection:
             connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         admin_engine.dispose()
+
+
+def _postgres_vector_engine(database_url):
+    extension_engine = create_engine(database_url)
+    try:
+        with extension_engine.begin() as connection:
+            connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    finally:
+        extension_engine.dispose()
+
+    engine = create_engine(database_url)
+    event.listen(
+        engine, "connect", lambda connection, _record: register_vector(connection)
+    )
+    return engine
 
 
 def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
@@ -558,3 +576,279 @@ def test_postgres_embedding_backfill_is_idempotent_across_keyset_batches(
     with Session(engine) as session:
         assert session.query(MemoryEmbedding).count() == 3
     engine.dispose()
+
+
+def test_postgres_similarity_search_orders_results_and_filters_user_before_limit(
+    postgres_schema,
+):
+    scoped_url, _schema = postgres_schema
+    engine = _postgres_vector_engine(scoped_url)
+    Base.metadata.create_all(engine)
+
+    def add_indexed_memory(session, memory_id, user_id, vector):
+        memory = Memory(
+            id=memory_id,
+            title=memory_id,
+            content="PostgreSQL similarity fixture",
+            category="work",
+            is_favorite=False,
+            user_id=user_id,
+        )
+        session.add(memory)
+        session.flush()
+        fingerprint = "a" * 64
+        session.add(
+            MemoryEmbedding(
+                memory_id=memory_id,
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                status="completed",
+                input_version=EMBEDDING_INPUT_VERSION,
+                source_fingerprint=fingerprint,
+                indexed_source_fingerprint=fingerprint,
+                indexed_input_version=EMBEDDING_INPUT_VERSION,
+                indexed_provider="openai",
+                indexed_model="text-embedding-3-small",
+                vector=vector,
+                desired_metadata_json={},
+                indexed_metadata_json={},
+            )
+        )
+
+    try:
+        with Session(engine) as session:
+            add_indexed_memory(
+                session,
+                "00000000-0000-0000-0000-000000000001",
+                "other-user",
+                [1.0, 0.0, 0.0],
+            )
+            add_indexed_memory(
+                session,
+                "10000000-0000-0000-0000-000000000001",
+                "user-1",
+                [1.0, 0.0, 0.0],
+            )
+            add_indexed_memory(
+                session,
+                "10000000-0000-0000-0000-000000000004",
+                "user-1",
+                [1.0, 0.0, 0.0],
+            )
+            add_indexed_memory(
+                session,
+                "10000000-0000-0000-0000-000000000002",
+                "user-1",
+                [0.8, 0.6, 0.0],
+            )
+            session.commit()
+
+        with Session(engine) as session:
+            hits = MemorySimilarityRepository(session).search_by_vector(
+                [1.0, 0.0, 0.0],
+                user_id="user-1",
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                top_k=3,
+            )
+
+        assert [hit.memory.id for hit in hits] == [
+            "10000000-0000-0000-0000-000000000001",
+            "10000000-0000-0000-0000-000000000004",
+            "10000000-0000-0000-0000-000000000002",
+        ]
+        assert [hit.similarity for hit in hits] == pytest.approx([1.0, 1.0, 0.8])
+        assert all(hit.memory.user_id == "user-1" for hit in hits)
+    finally:
+        engine.dispose()
+
+
+def test_postgres_similarity_filters_effective_metadata_and_excludes_stale_rows(
+    postgres_schema,
+):
+    scoped_url, _schema = postgres_schema
+    engine = _postgres_vector_engine(scoped_url)
+    Base.metadata.create_all(engine)
+
+    def add_memory_embedding(
+        session,
+        memory_id,
+        *,
+        status="completed",
+        input_version=EMBEDDING_INPUT_VERSION,
+        indexed_input_version=None,
+        indexed_fingerprint=None,
+        metadata=None,
+        provider="openai",
+        model="text-embedding-3-small",
+        dimensions=3,
+        vector=None,
+    ):
+        session.add(
+            Memory(
+                id=memory_id,
+                title=memory_id,
+                content="Metadata filter fixture",
+                category="work",
+                is_favorite=False,
+                user_id="user-1",
+            )
+        )
+        session.flush()
+        fingerprint = "b" * 64
+        session.add(
+            MemoryEmbedding(
+                memory_id=memory_id,
+                provider=provider,
+                model=model,
+                dimensions=dimensions,
+                status=status,
+                input_version=input_version,
+                source_fingerprint=fingerprint,
+                indexed_source_fingerprint=indexed_fingerprint or fingerprint,
+                indexed_input_version=indexed_input_version or input_version,
+                indexed_provider=provider,
+                indexed_model=model,
+                vector=[1.0, 0.0, 0.0] if vector is None else vector,
+                desired_metadata_json=metadata or {},
+                indexed_metadata_json=metadata or {},
+            )
+        )
+
+    try:
+        with Session(engine) as session:
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000001",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [
+                        {"name": "Python", "entity_type": "technology"},
+                        {"name": "Rust", "entity_type": "technology"},
+                    ],
+                    "importance": 4,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000002",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Go", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000003",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python"],
+                    "entities": [{"name": "Rust", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000004",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Java", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000005",
+                status="pending",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Rust", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000006",
+                status="failed",
+                input_version="memory-v0",
+                indexed_input_version="memory-v0",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Rust", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000007",
+                status="failed",
+                indexed_fingerprint="c" * 64,
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Rust", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000008",
+                model="text-embedding-3-large",
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Rust", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            add_memory_embedding(
+                session,
+                "20000000-0000-0000-0000-000000000009",
+                dimensions=2,
+                vector=[1.0, 0.0],
+                metadata={
+                    "category": "technology",
+                    "tags": ["python", "database"],
+                    "entities": [{"name": "Rust", "entity_type": "technology"}],
+                    "importance": 5,
+                },
+            )
+            session.commit()
+
+        with Session(engine) as session:
+            hits = MemorySimilarityRepository(session).search_by_vector(
+                [1.0, 0.0, 0.0],
+                user_id="user-1",
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+                top_k=5,
+                category="technology",
+                tags=["python", "database"],
+                entities=["Rust", "Go"],
+                min_importance=4,
+            )
+            no_hits = MemorySimilarityRepository(session).search_by_vector(
+                [1.0, 0.0, 0.0],
+                user_id="user-with-no-memories",
+                provider="openai",
+                model="text-embedding-3-small",
+                dimensions=3,
+            )
+
+        assert [hit.memory.id for hit in hits] == [
+            "20000000-0000-0000-0000-000000000001",
+            "20000000-0000-0000-0000-000000000002",
+        ]
+        assert [hit.similarity for hit in hits] == pytest.approx([1.0, 1.0])
+        assert no_hits == []
+    finally:
+        engine.dispose()

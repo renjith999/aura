@@ -33,11 +33,15 @@ from app.models.memory_embedding import MemoryEmbedding
 from app.models.memory_embedding_attempt import MemoryEmbeddingAttempt
 from app.models.memory_enrichment import MemoryEnrichment
 from app.models.memory_enrichment_attempt import MemoryEnrichmentAttempt
+from app.models.query_embedding_attempt import QueryEmbeddingAttempt
+from app.models.query_embedding_usage_window import QueryEmbeddingUsageWindow
+from app.models.user import User
 from app.repositories.memory_embedding_repository import (
     EmbeddingClaim,
     MemoryEmbeddingRepository,
 )
 from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
+from app.repositories.query_embedding_repository import QueryEmbeddingRepository
 from app.repositories.memory_similarity_repository import MemorySimilarityRepository
 from app.services.embedding_input import EMBEDDING_INPUT_VERSION, build_embedding_input
 from app.services.embedding_service import EmbeddingProviderError, EmbeddingResult
@@ -45,6 +49,127 @@ from app.services.memory_embedding_tasks import process_memory_embedding
 
 API_ROOT = Path(__file__).parents[1]
 PRE_USAGE_REVISION = "b59a14d6e320"
+
+
+def test_postgres_query_embedding_rate_limit_is_atomic_and_user_scoped(
+    postgres_schema,
+):
+    scoped_url, _schema = postgres_schema
+    config = Config(str(API_ROOT / "alembic.ini"))
+    command.upgrade(config, "head")
+    engine = create_engine(scoped_url, pool_size=8, max_overflow=0)
+    user_ids = [str(uuid4()), str(uuid4())]
+    with Session(engine) as session:
+        session.add_all(
+            [
+                User(id=user_id, email=f"{user_id}@example.com", password_hash="hash")
+                for user_id in user_ids
+            ]
+        )
+        session.commit()
+
+    limit = 5
+    gate = Barrier(20)
+
+    def consume(user_id):
+        with Session(engine) as session:
+            gate.wait(timeout=10)
+            decision = QueryEmbeddingRepository(session).consume_request(
+                user_id=user_id,
+                now=datetime.now(UTC),
+                limit=limit,
+                window_seconds=60,
+            )
+            session.commit()
+            return decision
+
+    jobs = [user_ids[0]] * 10 + [user_ids[1]] * 10
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        decisions = list(pool.map(consume, jobs))
+    first_decisions = decisions[:10]
+    second_decisions = decisions[10:]
+    assert sum(decision.allowed for decision in first_decisions) == limit
+    assert sum(decision.allowed for decision in second_decisions) == limit
+    assert all(
+        decision.retry_after_seconds is not None
+        for decision in first_decisions + second_decisions
+        if not decision.allowed
+    )
+    with Session(engine) as session:
+        first_window = session.get(QueryEmbeddingUsageWindow, user_ids[0])
+        assert first_window is not None
+        assert first_window.request_count == limit
+
+    with Session(engine) as session:
+        other_window = session.get(QueryEmbeddingUsageWindow, user_ids[1])
+        assert other_window is not None and other_window.request_count == limit
+    engine.dispose()
+
+
+def test_postgres_query_embedding_attempt_lifecycle_and_window_expiry(
+    postgres_schema,
+):
+    scoped_url, _schema = postgres_schema
+    config = Config(str(API_ROOT / "alembic.ini"))
+    command.upgrade(config, "head")
+    engine = create_engine(scoped_url)
+    user_id = str(uuid4())
+    with Session(engine) as session:
+        session.add(User(id=user_id, email=f"{user_id}@example.com", password_hash="hash"))
+        session.commit()
+        repository = QueryEmbeddingRepository(session)
+        old_now = datetime.now(UTC) - timedelta(seconds=120)
+        assert repository.consume_request(
+            user_id=user_id, now=old_now, limit=1, window_seconds=60
+        ).allowed
+        session.commit()
+        assert repository.consume_request(
+            user_id=user_id, now=datetime.now(UTC), limit=1, window_seconds=60
+        ).allowed
+        session.commit()
+        attempt_id = repository.create_started_attempt(
+            user_id=user_id, provider="openai", requested_model="embed"
+        )
+        session.commit()
+
+    with Session(engine) as session:
+        attempt = session.get(QueryEmbeddingAttempt, attempt_id)
+        assert attempt is not None and attempt.provider_outcome == "started"
+        assert QueryEmbeddingRepository(session).mark_succeeded(
+            attempt_id=attempt_id,
+            user_id=user_id,
+            returned_model="embed-v2",
+            request_id="req-success",
+            input_tokens=None,
+            total_tokens=None,
+            estimated_cost=None,
+            currency=None,
+            pricing_version=None,
+            response_received_at=datetime.now(UTC),
+        )
+        session.commit()
+
+    with Session(engine) as session:
+        attempt = session.get(QueryEmbeddingAttempt, attempt_id)
+        assert attempt.provider_outcome == "succeeded"
+        assert attempt.input_tokens is None
+        assert attempt.estimated_cost is None
+        repository = QueryEmbeddingRepository(session)
+        failed_id = repository.create_started_attempt(
+            user_id=user_id, provider="openai", requested_model="embed"
+        )
+        session.commit()
+        assert repository.mark_failed(
+            attempt_id=failed_id,
+            user_id=user_id,
+            provider_outcome="failed",
+            error_code="sanitized_error",
+        )
+        session.commit()
+        failed = session.get(QueryEmbeddingAttempt, failed_id)
+        assert failed.provider_outcome == "failed"
+        assert failed.error_code == "sanitized_error"
+    engine.dispose()
 
 
 @pytest.fixture

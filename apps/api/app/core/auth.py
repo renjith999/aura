@@ -1,10 +1,11 @@
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db_session
+from app.core.database import SessionLocal, get_db_session
 from app.core.security import hash_access_token, utc_now
 from app.repositories.auth_repository import AuthRepository
 
@@ -15,6 +16,26 @@ DbSession = Annotated[Session, Depends(get_db_session)]
 def get_current_user_id(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     session: DbSession,
+) -> str:
+    return _resolve_user_id(credentials, session)
+
+
+def get_semantic_search_session_factory() -> Callable[[], Session]:
+    return SessionLocal
+
+
+def get_semantic_search_user_id(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    session_factory: Annotated[
+        Callable[[], Session], Depends(get_semantic_search_session_factory)
+    ],
+) -> str:
+    with session_factory() as session:
+        return _resolve_user_id(credentials, session)
+
+
+def _resolve_user_id(
+    credentials: HTTPAuthorizationCredentials | None, session: Session
 ) -> str:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise _authentication_error()
@@ -36,3 +57,4 @@ def _authentication_error() -> HTTPException:
 
 
 CurrentUserId = Annotated[str, Depends(get_current_user_id)]
+SemanticSearchUserId = Annotated[str, Depends(get_semantic_search_user_id)]

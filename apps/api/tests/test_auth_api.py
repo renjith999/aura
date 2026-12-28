@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.core.auth import get_semantic_search_session_factory
 from app.core.database import get_db_session
 from app.core.security import utc_now
 from app.main import app
@@ -67,6 +68,7 @@ def auth_client(tmp_path, monkeypatch):
             yield session
 
     app.dependency_overrides[get_db_session] = override_session
+    app.dependency_overrides[get_semantic_search_session_factory] = lambda: test_session
     with TestClient(app) as client:
         yield client, test_session
     app.dependency_overrides.clear()
@@ -250,3 +252,43 @@ def test_semantic_search_requires_auth_and_uses_authenticated_user(
         assert response.json() == []
 
     assert received_user_ids == [first["user"]["id"], second["user"]["id"]]
+
+
+def test_semantic_search_auth_session_closes_before_service_invocation(
+    auth_client, monkeypatch
+):
+    client, test_session = auth_client
+    account = register(client).json()
+    events = []
+
+    def tracked_session_factory():
+        session = test_session()
+        original_close = session.close
+
+        def close():
+            original_close()
+            events.append("auth_session_closed")
+
+        session.close = close
+        return session
+
+    app.dependency_overrides[get_semantic_search_session_factory] = (
+        lambda: tracked_session_factory
+    )
+
+    class SearchService:
+        async def search(self, _query, *, user_id, **_kwargs):
+            assert "auth_session_closed" in events
+            events.append(("search_started", user_id))
+            return []
+
+    monkeypatch.setattr(
+        "app.api.routes.memories.MemorySimilarityService", SearchService
+    )
+    response = client.post(
+        "/memories/search",
+        headers={"Authorization": f"Bearer {account['access_token']}"},
+        json={"query": "private"},
+    )
+    assert response.status_code == 200
+    assert events[-1] == ("search_started", account["user"]["id"])

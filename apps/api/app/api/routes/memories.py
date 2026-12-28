@@ -11,7 +11,7 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session
 
-from app.core.auth import CurrentUserId
+from app.core.auth import CurrentUserId, SemanticSearchUserId
 from app.core.database import get_db_session
 from app.prompts.memory_enrichment.registry import get_memory_enrichment_prompt
 from app.repositories.memory_embedding_repository import MemoryEmbeddingRepository
@@ -38,6 +38,10 @@ from app.services.memory_enrichment_service import (
 from app.services.memory_enrichment_tasks import process_memory_enrichment
 from app.services.memory_service import MemoryService
 from app.services.memory_similarity_service import MemorySimilarityService
+from app.services.query_embedding_usage_service import (
+    QueryEmbeddingAuditError,
+    QueryEmbeddingRateLimitExceeded,
+)
 
 router = APIRouter(prefix="/memories", tags=["Memories"])
 DbSession = Annotated[Session, Depends(get_db_session)]
@@ -83,7 +87,7 @@ def list_memories(
 @router.post("/search", response_model=list[SemanticSearchResult])
 async def search_memories(
     data: SemanticSearchRequest,
-    user_id: CurrentUserId,
+    user_id: SemanticSearchUserId,
 ) -> list[SemanticSearchResult]:
     try:
         hits = await MemorySimilarityService().search(
@@ -95,6 +99,17 @@ async def search_memories(
             entities=data.entities,
             min_importance=data.min_importance,
         )
+    except QueryEmbeddingRateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Query embedding usage limit reached. Try again later.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from None
+    except QueryEmbeddingAuditError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Semantic search is temporarily unavailable.",
+        ) from None
     except EmbeddingProviderError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

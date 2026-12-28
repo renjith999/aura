@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.core.auth import get_semantic_search_session_factory
 from app.core.database import get_db_session
 from app.main import app
 from app.models.base import Base
@@ -26,6 +27,7 @@ def auth_client(tmp_path):
             yield session
 
     app.dependency_overrides[get_db_session] = override_session
+    app.dependency_overrides[get_semantic_search_session_factory] = lambda: test_session
     with TestClient(app) as client:
         yield client, test_session
     app.dependency_overrides.clear()

@@ -13,21 +13,22 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: aura
+          POSTGRES_DB: aura_aura62_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d aura"
+          --health-cmd "pg_isready -U postgres -d aura_aura62_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
     env:
-      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/aura
-      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/aura
+      CI: "true"
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/aura_aura62_test
+      AURA62_POSTGRES_TEST_URL: postgresql+psycopg://postgres:postgres@localhost:5432/aura_aura62_test
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -46,14 +47,17 @@ jobs:
       - name: Apply database migrations
         working-directory: apps/api
         run: uv run alembic upgrade head
+      - name: Run Python unit and API tests
+        working-directory: apps/api
+        run: uv run pytest --ignore=tests/test_postgres_enrichment_contract.py
+      - name: Run mandatory PostgreSQL integration tests
+        working-directory: apps/api
+        run: uv run pytest -v tests/test_postgres_enrichment_contract.py
       - name: Check Python formatting and lint
         working-directory: apps/api
         run: |
           uv run ruff format --check app tests
           uv run ruff check app tests
-      - name: Run Python tests
-        working-directory: apps/api
-        run: uv run pytest
       - run: pnpm format:check
       - run: pnpm typecheck
       - run: pnpm lint

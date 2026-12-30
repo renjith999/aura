@@ -147,4 +147,4 @@ Use the isolated migration test instructions in [the API guide](../apps/api/READ
 - Manual overrides are separate from AI fields and are overlaid by the response layer. They do not modify `memories.content`.
 - Deleting a memory cascades its current enrichment and override rows. Attempt rows remain and their `memory_id` becomes null.
 - Deleting a memory also cascades its `memory_embeddings` strategy rows and vectors. `memory_embedding_attempts` rows are retained with `memory_id` set to null.
-- Schema checks are defined both by models/migrations and exercised by SQLite and disposable PostgreSQL tests. PostgreSQL-specific claim/concurrency and migration contract tests skip if their dedicated test URL is not configured.
+- Schema checks are defined both by models/migrations and exercised by SQLite and disposable PostgreSQL tests. PostgreSQL-specific tests skip locally if their dedicated test URL is not configured; CI fails if it is missing and runs the suite as a mandatory step.

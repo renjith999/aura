@@ -42,8 +42,8 @@ from app.repositories.memory_embedding_repository import (
     MemoryEmbeddingRepository,
 )
 from app.repositories.memory_enrichment_repository import MemoryEnrichmentRepository
-from app.repositories.query_embedding_repository import QueryEmbeddingRepository
 from app.repositories.memory_similarity_repository import MemorySimilarityRepository
+from app.repositories.query_embedding_repository import QueryEmbeddingRepository
 from app.services.embedding_input import EMBEDDING_INPUT_VERSION, build_embedding_input
 from app.services.embedding_service import EmbeddingProviderError, EmbeddingResult
 from app.services.memory_embedding_tasks import process_memory_embedding
@@ -116,7 +116,9 @@ def test_postgres_query_embedding_attempt_lifecycle_and_window_expiry(
     engine = create_engine(scoped_url)
     user_id = str(uuid4())
     with Session(engine) as session:
-        session.add(User(id=user_id, email=f"{user_id}@example.com", password_hash="hash"))
+        session.add(
+            User(id=user_id, email=f"{user_id}@example.com", password_hash="hash")
+        )
         session.commit()
         repository = QueryEmbeddingRepository(session)
         old_now = datetime.now(UTC) - timedelta(seconds=120)
@@ -177,6 +179,10 @@ def test_postgres_query_embedding_attempt_lifecycle_and_window_expiry(
 def postgres_schema(monkeypatch):
     raw_url = os.getenv("AURA62_POSTGRES_TEST_URL")
     if not raw_url:
+        if os.getenv("CI", "").lower() == "true":
+            pytest.fail(
+                "AURA62_POSTGRES_TEST_URL must be set in CI to run PostgreSQL tests."
+            )
         pytest.skip("Set AURA62_POSTGRES_TEST_URL to a disposable PostgreSQL test DB.")
     base_url = make_url(raw_url)
     if base_url.get_backend_name() != "postgresql":
@@ -186,19 +192,28 @@ def postgres_schema(monkeypatch):
 
     schema = f"aura62_{uuid4().hex}"
     admin_engine = create_engine(base_url)
-    with admin_engine.begin() as connection:
-        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-
-    scoped_url = base_url.set(
-        query={**base_url.query, "options": f"-csearch_path={schema},public"}
-    )
-    monkeypatch.setenv("DATABASE_URL", scoped_url.render_as_string(hide_password=False))
+    schema_created = False
     try:
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            schema_created = True
+
+        scoped_url = base_url.set(
+            query={**base_url.query, "options": f"-csearch_path={schema},public"}
+        )
+        monkeypatch.setenv(
+            "DATABASE_URL", scoped_url.render_as_string(hide_password=False)
+        )
         yield scoped_url, schema
     finally:
-        with admin_engine.begin() as connection:
-            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        admin_engine.dispose()
+        try:
+            if schema_created:
+                with admin_engine.begin() as connection:
+                    connection.execute(
+                        text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                    )
+        finally:
+            admin_engine.dispose()
 
 
 def _postgres_vector_engine(database_url):
@@ -732,8 +747,8 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
 
     previous_overrides = app.dependency_overrides.copy()
     app.dependency_overrides[get_db_session] = override_session
-    app.dependency_overrides[get_semantic_search_session_factory] = (
-        lambda: session_factory
+    app.dependency_overrides[get_semantic_search_session_factory] = lambda: (
+        session_factory
     )
     try:
         with TestClient(app) as client:
@@ -959,7 +974,9 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
                     and attempt.provider_outcome == "succeeded"
                     for attempt in query_attempts
                 )
-                query_audit_columns = set(QueryEmbeddingAttempt.__table__.columns.keys())
+                query_audit_columns = set(
+                    QueryEmbeddingAttempt.__table__.columns.keys()
+                )
                 assert not query_audit_columns.intersection(
                     {"query_text", "embedding", "embedding_vector", "vector"}
                 )

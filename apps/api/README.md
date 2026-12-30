@@ -496,22 +496,25 @@ uv run alembic upgrade head
 ## Integration and regression tests
 
 The normal API suite uses isolated SQLite databases and does not need the local
-development database. To include the PostgreSQL-only migration and parallel worker
-claim tests, set `AURA62_POSTGRES_TEST_URL` to a disposable PostgreSQL database whose
-name ends in `_aura62_test`. The tests create and remove uniquely named schemas in
-that database; never point this variable at the development database.
+development database. The PostgreSQL integration suite contains 13 migration,
+query-embedding, worker concurrency, and semantic-search tests. Set
+`AURA62_POSTGRES_TEST_URL` to a disposable PostgreSQL database whose name ends in
+`_aura62_test`; the tests create and remove uniquely named schemas in that database.
+Never point this variable at a development or production database. Locally, the
+PostgreSQL tests skip when the variable is unset. In CI, missing configuration fails
+the test fixture, and the workflow runs this suite as a separate mandatory step.
 
 ```powershell
 $env:AURA62_POSTGRES_TEST_URL = "postgresql+psycopg://<user>:<password>@<host>:5432/aura_aura62_test"
 uv run pytest tests/test_postgres_enrichment_contract.py
-uv run pytest
+uv run pytest --ignore=tests/test_postgres_enrichment_contract.py
 ```
 
-The PostgreSQL migration scenario upgrades through Alembic head from the revision
-before AURA-61, checks the existing-row generation backfill, usage constraints,
-foreign-key deletion behavior and downgrade. The concurrency scenario uses two
-independent PostgreSQL sessions competing to claim one pending job. Both tests skip
-when the disposable database URL is not configured.
+CI provisions PostgreSQL 16 with pgvector and configures the integration database.
+General API regression tests leave `TEST_DATABASE_URL` unset so they continue to use
+their isolated SQLite fixtures. The migration scenarios exercise Alembic upgrades and
+downgrades; the concurrent scenarios use independent PostgreSQL sessions. Provider
+calls use fakes and do not require OpenAI credentials.
 
 Semantic search request example:
 

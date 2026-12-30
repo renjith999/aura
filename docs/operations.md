@@ -116,7 +116,13 @@ uv run ruff check app tests migrations
 uv run ruff format --check app tests migrations
 ```
 
-PostgreSQL migration and concurrent-claim tests use a dedicated disposable database configured with `AURA62_POSTGRES_TEST_URL`; see the safety instructions in the API README before running them.
+PostgreSQL integration tests use a dedicated disposable database configured with
+`AURA62_POSTGRES_TEST_URL`; the database name must end in `_aura62_test`. Tests create
+and drop random schemas there. Locally, the suite skips when the variable is unset;
+CI treats missing configuration as a failure and runs the suite as a mandatory
+separate step. CI uses PostgreSQL 16 with pgvector. General API tests keep
+`TEST_DATABASE_URL` unset and use isolated SQLite fixtures. See the API README for
+the local test command and database safety instructions.
 
 Embedding attempts are audited in `memory_embedding_attempts`. Configure
 `OPENAI_EMBEDDING_PRICING_VERSION` and `OPENAI_EMBEDDING_MODEL_PRICING` only with

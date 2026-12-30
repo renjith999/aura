@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.commands.embedding_backfill import BackfillOptions, run_backfill
+from app.core.auth import get_semantic_search_session_factory
 from app.core.config import settings
 from app.core.database import get_db_session
 from app.main import app
@@ -674,10 +675,17 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
     provider_started = Event()
     allow_provider_response = Event()
     failure_recorded = False
+    query_failure_recorded = False
 
     class FakeEmbeddingService:
         async def embed(self, input_text):
             nonlocal failure_recorded
+            nonlocal query_failure_recorded
+            if input_text == "Retryable semantic query" and not query_failure_recorded:
+                query_failure_recorded = True
+                raise EmbeddingProviderError(
+                    "Deterministic transient query provider failure.", retryable=True
+                )
             if "Retryable first user's memory" in input_text and not failure_recorded:
                 failure_recorded = True
                 raise EmbeddingProviderError(
@@ -712,7 +720,11 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
         "app.services.memory_similarity_service.SessionLocal", session_factory
     )
     monkeypatch.setattr(
-        "app.services.memory_similarity_service.EmbeddingService", FakeEmbeddingService
+        "app.services.query_embedding_usage_service.EmbeddingService",
+        FakeEmbeddingService,
+    )
+    monkeypatch.setattr(
+        "app.services.query_embedding_usage_service.SessionLocal", session_factory
     )
     monkeypatch.setattr(
         "app.api.routes.memories.process_memory_enrichment", skip_enrichment
@@ -720,6 +732,9 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
 
     previous_overrides = app.dependency_overrides.copy()
     app.dependency_overrides[get_db_session] = override_session
+    app.dependency_overrides[get_semantic_search_session_factory] = (
+        lambda: session_factory
+    )
     try:
         with TestClient(app) as client:
             first_auth = client.post(
@@ -744,6 +759,8 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
             second_headers = {
                 "Authorization": f"Bearer {second_auth.json()['access_token']}"
             }
+            first_user_id = first_auth.json()["user"]["id"]
+            second_user_id = second_auth.json()["user"]["id"]
 
             first_created = client.post(
                 "/memories",
@@ -828,6 +845,13 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
                 assert len(successful_attempts) == 1
                 assert successful_attempts[0].indexing_outcome == "indexed"
                 assert successful_attempts[0].input_tokens == 7
+
+            failed_query = client.post(
+                "/memories/search",
+                headers=first_headers,
+                json={"query": "Retryable semantic query", "limit": 10},
+            )
+            assert failed_query.status_code == 502
 
             first_search = client.post(
                 "/memories/search",
@@ -914,6 +938,39 @@ def test_postgres_authenticated_api_embedding_worker_and_search_lifecycle(
             assert [item["id"] for item in other_user_search.json()] == [second_id]
 
             with session_factory() as session:
+                query_attempts = session.query(QueryEmbeddingAttempt).all()
+                assert query_attempts
+                assert all(
+                    attempt.user_id in {first_user_id, second_user_id}
+                    for attempt in query_attempts
+                )
+                assert any(
+                    attempt.user_id == first_user_id
+                    and attempt.provider_outcome == "failed"
+                    for attempt in query_attempts
+                )
+                assert any(
+                    attempt.user_id == first_user_id
+                    and attempt.provider_outcome == "succeeded"
+                    for attempt in query_attempts
+                )
+                assert any(
+                    attempt.user_id == second_user_id
+                    and attempt.provider_outcome == "succeeded"
+                    for attempt in query_attempts
+                )
+                query_audit_columns = set(QueryEmbeddingAttempt.__table__.columns.keys())
+                assert not query_audit_columns.intersection(
+                    {"query_text", "embedding", "embedding_vector", "vector"}
+                )
+
+                usage_windows = session.query(QueryEmbeddingUsageWindow).all()
+                assert {window.user_id for window in usage_windows} == {
+                    first_user_id,
+                    second_user_id,
+                }
+                assert all(window.request_count > 0 for window in usage_windows)
+
                 audited_ids = [
                     item.id
                     for item in session.query(MemoryEmbeddingAttempt)

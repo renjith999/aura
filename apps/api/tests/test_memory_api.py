@@ -9,7 +9,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.core.auth import get_current_user_id
+from app.core.auth import (
+    get_current_user_id,
+    get_semantic_search_session_factory,
+    get_semantic_search_user_id,
+)
 from app.core.config import OpenAIModelPricing, settings
 from app.core.database import get_db_session
 from app.main import app
@@ -104,7 +108,9 @@ def memory_client(tmp_path, monkeypatch):
             yield session
 
     app.dependency_overrides[get_db_session] = override_session
+    app.dependency_overrides[get_semantic_search_session_factory] = lambda: test_session
     app.dependency_overrides[get_current_user_id] = lambda: identity["user_id"]
+    app.dependency_overrides[get_semantic_search_user_id] = lambda: identity["user_id"]
     app.state.test_session_factory = test_session
 
     try:
@@ -612,6 +618,7 @@ def test_memory_routes_require_authenticated_user(memory_client):
     client, _ = memory_client
 
     app.dependency_overrides.pop(get_current_user_id)
+    app.dependency_overrides.pop(get_semantic_search_user_id)
 
     response = client.get("/memories")
 
@@ -1150,6 +1157,52 @@ def test_semantic_search_returns_empty_array_when_no_matches(
     response = client.post("/memories/search", json={"query": "no match"})
     assert response.status_code == 200
     assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    ("exception_type", "expected_status", "expected_code"),
+    [
+        ("rate_limit", 429, "rate_limited"),
+        ("audit", 503, "unavailable"),
+    ],
+)
+def test_semantic_search_maps_query_embedding_usage_errors_safely(
+    memory_client, monkeypatch, exception_type, expected_status, expected_code
+):
+    from app.services.query_embedding_usage_service import (
+        QueryEmbeddingAuditError,
+        QueryEmbeddingRateLimitExceeded,
+    )
+
+    client, _ = memory_client
+    error = (
+        QueryEmbeddingRateLimitExceeded(17)
+        if exception_type == "rate_limit"
+        else QueryEmbeddingAuditError("private database details")
+    )
+
+    class SearchService:
+        async def search(self, *_args, **_kwargs):
+            raise error
+
+    monkeypatch.setattr(
+        "app.api.routes.memories.MemorySimilarityService", SearchService
+    )
+    response = client.post("/memories/search", json={"query": "valid"})
+    assert response.status_code == expected_status
+    assert response.json()["code"] == expected_code
+    assert "private" not in response.text
+    if expected_status == 429:
+        assert response.headers["Retry-After"] == "17"
+
+
+def test_semantic_search_rejects_client_supplied_user_id(memory_client):
+    client, _ = memory_client
+    response = client.post(
+        "/memories/search", json={"query": "valid", "user_id": "other-user"}
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "validation_error"
 
 
 @pytest.mark.parametrize(

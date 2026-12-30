@@ -3,14 +3,16 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.dialects import postgresql
 
+from app.core.config import OpenAIEmbeddingPricing, settings
 from app.models.memory import Memory
 from app.repositories.memory_similarity_repository import (
     MAX_SIMILARITY_TOP_K,
     MemorySimilarityRepository,
     validate_query_vector,
 )
-from app.services.embedding_service import EmbeddingResult
+from app.services.embedding_cost import calculate_embedding_cost
 from app.services.memory_similarity_service import MemorySimilarityService
+from app.services.query_embedding_usage_service import QueryEmbeddingRateLimitExceeded
 
 
 class FakeSession:
@@ -154,7 +156,7 @@ async def test_similarity_service_rejects_blank_query_before_embedding():
 
     service = MemorySimilarityService(
         session_factory=lambda: FakeSession(events=events),
-        embedding_service_factory=NeverCreateEmbeddingService,
+        query_embedding_usage_service_factory=NeverCreateEmbeddingService,
     )
 
     with pytest.raises(ValueError, match="query"):
@@ -167,29 +169,154 @@ async def test_similarity_service_rejects_blank_query_before_embedding():
 async def test_similarity_service_embeds_before_opening_database_session():
     events = []
 
-    class FakeEmbeddingService:
-        async def embed(self, text):
-            events.append(("embed", text))
-            return EmbeddingResult(
+    class FakeUsageService:
+        async def embed(self, text, *, user_id):
+            events.append(("embed", text, user_id))
+            return SimpleNamespace(
                 vector=[1.0, 0.0],
                 provider="openai",
                 model="text-embedding-3-small",
                 dimensions=2,
             )
 
-        async def aclose(self):
-            events.append("client_closed")
-
     service = MemorySimilarityService(
         session_factory=lambda: FakeSession(events=events),
-        embedding_service_factory=FakeEmbeddingService,
+        query_embedding_usage_service_factory=FakeUsageService,
     )
 
     assert await service.search("search terms", user_id="user-1") == []
     assert events == [
-        ("embed", "search terms"),
-        "client_closed",
+        ("embed", "search terms", "user-1"),
         "session_open",
         "query",
         "session_close",
     ]
+
+
+@pytest.mark.asyncio
+async def test_similarity_service_forwards_all_retrieval_filters_after_embedding():
+    events = []
+
+    class FakeUsageService:
+        async def embed(self, query, *, user_id):
+            events.append(("embed", query, user_id))
+            return SimpleNamespace(
+                vector=[1.0, 0.0],
+                provider="openai",
+                model="returned-model",
+                dimensions=2,
+            )
+
+    class CapturingRepository:
+        def __init__(self, _session):
+            pass
+
+        @staticmethod
+        def validate_scope(_user_id, _top_k):
+            return None
+
+        def search_by_vector(self, vector, **kwargs):
+            events.append(("retrieve", vector, kwargs))
+            return []
+
+    from app.services import memory_similarity_service as module
+
+    original = module.MemorySimilarityRepository
+    module.MemorySimilarityRepository = CapturingRepository
+    try:
+        service = MemorySimilarityService(
+            session_factory=lambda: FakeSession(events=events),
+            query_embedding_usage_service_factory=FakeUsageService,
+        )
+        assert await service.search(
+            "search terms",
+            user_id="authenticated-user",
+            top_k=4,
+            category="work",
+            tags=["python"],
+            entities=["Python"],
+            min_importance=3,
+        ) == []
+    finally:
+        module.MemorySimilarityRepository = original
+
+    assert events[0] == ("embed", "search terms", "authenticated-user")
+    assert events[1] == "session_open"
+    assert events[2] == (
+        "retrieve",
+        [1.0, 0.0],
+        {
+            "user_id": "authenticated-user",
+            "provider": "openai",
+            "model": "returned-model",
+            "dimensions": 2,
+            "top_k": 4,
+            "category": "work",
+            "tags": ["python"],
+            "entities": ["Python"],
+            "min_importance": 3,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_similarity_service_does_not_retrieve_after_rate_limit_rejection():
+    events = []
+
+    class RateLimitedUsageService:
+        async def embed(self, _query, *, user_id):
+            events.append(("rate_limited", user_id))
+            raise QueryEmbeddingRateLimitExceeded(12)
+
+    def session_factory():
+        events.append("retrieval_session_open")
+        return FakeSession(events=events)
+
+    service = MemorySimilarityService(
+        session_factory=session_factory,
+        query_embedding_usage_service_factory=RateLimitedUsageService,
+    )
+    with pytest.raises(QueryEmbeddingRateLimitExceeded):
+        await service.search("search terms", user_id="user-1")
+    assert events == [("rate_limited", "user-1")]
+
+
+def test_query_usage_service_factory_passes_openai_pricing(monkeypatch):
+    pricing = {"configured-model": OpenAIEmbeddingPricing(input_per_million="0.5")}
+    monkeypatch.setattr(settings, "embedding_provider", "openai")
+    monkeypatch.setattr(settings, "openai_embedding_model", "configured-model")
+    monkeypatch.setattr(settings, "openai_embedding_model_pricing", pricing)
+    monkeypatch.setattr(settings, "openai_embedding_pricing_version", "catalog-v3")
+
+    usage_service = MemorySimilarityService._create_query_embedding_usage_service()
+
+    assert usage_service.provider == "openai"
+    assert usage_service.requested_model == "configured-model"
+    assert usage_service.pricing == pricing
+    assert usage_service.pricing_version == "catalog-v3"
+
+
+def test_local_query_usage_service_gets_no_openai_pricing(monkeypatch):
+    local_model = "same-name-as-openai-model"
+    pricing = {
+        local_model: OpenAIEmbeddingPricing(input_per_million="0.5")
+    }
+    monkeypatch.setattr(settings, "embedding_provider", "sentence-transformers")
+    monkeypatch.setattr(settings, "sentence_transformers_model", local_model)
+    monkeypatch.setattr(settings, "openai_embedding_model_pricing", pricing)
+    monkeypatch.setattr(settings, "openai_embedding_pricing_version", "catalog-v3")
+
+    usage_service = MemorySimilarityService._create_query_embedding_usage_service()
+    estimate = calculate_embedding_cost(
+        local_model,
+        1000,
+        usage_service.pricing,
+        usage_service.pricing_version or "unconfigured",
+    )
+
+    assert usage_service.provider == "sentence-transformers"
+    assert usage_service.requested_model == local_model
+    assert usage_service.pricing == {}
+    assert usage_service.pricing_version is None
+    assert estimate.amount is None
+    assert estimate.input_per_million is None

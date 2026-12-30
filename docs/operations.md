@@ -43,16 +43,22 @@ Settings load from environment variables or `apps/api/.env`; environment variabl
 | `LOG_LEVEL`                         | `INFO`                                   | Standard Python logging level accepted by settings.                                                                                                                  |
 | `ACCESS_TOKEN_TTL_SECONDS`          | `86400`                                  | Bearer-token lifetime, from 1 through 2,592,000 seconds.                                                                                                             |
 | `CHAT_RATE_LIMIT_PER_MINUTE`        | `10`                                     | Maximum per-user requests per configured window (the name is historical; the value is the count).                                                                    |
-| `CHAT_RATE_LIMIT_WINDOW_SECONDS`    | `60`                                     | Rolling chat limit window in seconds.                                                                                                                                |
+| `CHAT_RATE_LIMIT_WINDOW_SECONDS`    | `60`                                     | Chat usage window duration in seconds.                                                                                                                               |
+| `AURA_QUERY_EMBEDDING_RATE_LIMIT_PER_MINUTE` | `20`                            | Per-user semantic-search requests per window; valid range 1–1000. Primary environment variable; Settings alias: `query_embedding_rate_limit_per_minute`.             |
+| `AURA_QUERY_EMBEDDING_RATE_LIMIT_WINDOW_SECONDS` | `60`                         | Query-embedding window duration in seconds; valid range 1–86400. Primary environment variable; Settings alias: `query_embedding_rate_limit_window_seconds`.          |
 | `CHAT_MAX_INPUT_CHARACTERS`         | `4000`                                   | Maximum chat message length.                                                                                                                                         |
 | `CHAT_MAX_OUTPUT_TOKENS`            | `1000`                                   | Maximum output tokens requested for chat completions.                                                                                                                |
 | `VITE_API_URL`                      | `http://localhost:8000`                  | Frontend API origin; defined in `apps/web/.env.example`.                                                                                                             |
+
+The uppercase query-embedding names are the documented environment variables. The matching lower-case names are also accepted by `Settings` as alternate setting names.
 
 `OPENAI_API_KEY` and `DATABASE_URL` use secret types in application settings. Do not place secrets in logs, issue examples, or committed configuration. Production deployment packaging, secret rotation, and a dedicated worker deployment are not defined in this repository.
 
 For local embeddings, install `uv sync --project apps/api --extra local-embeddings`, set `EMBEDDING_PROVIDER=sentence-transformers`, and ensure the configured dimensions match the returned model vector. Local mode does not require the OpenAI embedding API. The embedding worker and search service use the same selected strategy identity.
 
 `OPENAI_API_KEY` is required for successful provider-backed memory enrichment. The enrichment service does not preflight whether it is configured and does not return a configuration-specific `503`; provider failures flow through the existing enrichment failure lifecycle and are reflected in the persisted enrichment status and attempt history.
+
+Semantic search has an independent per-user query-embedding rate limit. It defaults to 20 requests per 60-second window. The window starts with the first accepted request; subsequent accepted requests do not move its start, and it resets after the configured duration. Configure it with `AURA_QUERY_EMBEDDING_RATE_LIMIT_PER_MINUTE` (1–1000) and `AURA_QUERY_EMBEDDING_RATE_LIMIT_WINDOW_SECONDS` (1–86400). Exceeding the limit returns HTTP 429 with a positive `Retry-After` header in seconds. These settings do not change or consume the separate chat rate limit.
 
 ## Pricing configuration
 

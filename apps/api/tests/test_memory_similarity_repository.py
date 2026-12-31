@@ -228,15 +228,18 @@ async def test_similarity_service_forwards_all_retrieval_filters_after_embedding
             session_factory=lambda: FakeSession(events=events),
             query_embedding_usage_service_factory=FakeUsageService,
         )
-        assert await service.search(
-            "search terms",
-            user_id="authenticated-user",
-            top_k=4,
-            category="work",
-            tags=["python"],
-            entities=["Python"],
-            min_importance=3,
-        ) == []
+        assert (
+            await service.search(
+                "search terms",
+                user_id="authenticated-user",
+                top_k=4,
+                category="work",
+                tags=["python"],
+                entities=["Python"],
+                min_importance=3,
+            )
+            == []
+        )
     finally:
         module.MemorySimilarityRepository = original
 
@@ -298,9 +301,7 @@ def test_query_usage_service_factory_passes_openai_pricing(monkeypatch):
 
 def test_local_query_usage_service_gets_no_openai_pricing(monkeypatch):
     local_model = "same-name-as-openai-model"
-    pricing = {
-        local_model: OpenAIEmbeddingPricing(input_per_million="0.5")
-    }
+    pricing = {local_model: OpenAIEmbeddingPricing(input_per_million="0.5")}
     monkeypatch.setattr(settings, "embedding_provider", "sentence-transformers")
     monkeypatch.setattr(settings, "sentence_transformers_model", local_model)
     monkeypatch.setattr(settings, "openai_embedding_model_pricing", pricing)

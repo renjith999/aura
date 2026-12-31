@@ -104,5 +104,7 @@ def test_v1_3_contains_tag_generation_rules() -> None:
 
     assert "lowercase kebab-case" in instructions
     assert "Never generate more than 10 tags." in instructions
-    assert "Return an empty array when no useful tags can be identified." in instructions
+    assert (
+        "Return an empty array when no useful tags can be identified." in instructions
+    )
     assert "Avoid generic tags" in instructions

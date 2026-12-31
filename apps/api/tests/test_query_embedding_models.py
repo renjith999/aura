@@ -37,7 +37,12 @@ def test_attempt_defaults_and_nullable_usage_cost_fields():
 
 @pytest.mark.parametrize(
     "field,value",
-    [("input_tokens", -1), ("total_tokens", -1), ("estimated_cost", -1), ("actual_billed_cost", -1)],
+    [
+        ("input_tokens", -1),
+        ("total_tokens", -1),
+        ("estimated_cost", -1),
+        ("actual_billed_cost", -1),
+    ],
 )
 def test_attempt_rejects_negative_usage_and_cost(field, value):
     engine = _sqlite_engine()
@@ -47,7 +52,10 @@ def test_attempt_rejects_negative_usage_and_cost(field, value):
         session.add(user)
         session.flush()
         attempt = QueryEmbeddingAttempt(
-            user_id=user.id, provider="openai", requested_model="embed", **{field: value}
+            user_id=user.id,
+            provider="openai",
+            requested_model="embed",
+            **{field: value},
         )
         session.add(attempt)
         with pytest.raises(IntegrityError):
@@ -62,11 +70,20 @@ def test_provider_outcome_and_user_foreign_key_cascade():
         user = _user()
         session.add(user)
         session.commit()
-        session.add(QueryEmbeddingAttempt(user_id=user.id, provider="openai", requested_model="embed", provider_outcome="bad"))
+        session.add(
+            QueryEmbeddingAttempt(
+                user_id=user.id,
+                provider="openai",
+                requested_model="embed",
+                provider_outcome="bad",
+            )
+        )
         with pytest.raises(IntegrityError):
             session.commit()
         session.rollback()
-        attempt = QueryEmbeddingAttempt(user_id=user.id, provider="openai", requested_model="embed")
+        attempt = QueryEmbeddingAttempt(
+            user_id=user.id, provider="openai", requested_model="embed"
+        )
         window = QueryEmbeddingUsageWindow(
             user_id=user.id,
             window_started_at=datetime.now(UTC),

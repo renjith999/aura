@@ -44,7 +44,10 @@ def test_memory_entity_rejects_blank_names_and_extra_fields():
 def test_enrichment_entity_limit_and_deduplication_are_unchanged():
     entity = {"name": "Microsoft", "entity_type": "organization"}
     result = MemoryEnrichmentV1(
-        summary="Example.", category=None, memory_type=None, tags=[],
+        summary="Example.",
+        category=None,
+        memory_type=None,
+        tags=[],
         entities=[entity, {"name": "microsoft", "entity_type": "organization"}],
         importance=None,
     )
@@ -52,8 +55,13 @@ def test_enrichment_entity_limit_and_deduplication_are_unchanged():
 
     with pytest.raises(ValidationError):
         MemoryEnrichmentV1(
-            summary="Example.", category=None, memory_type=None, tags=[],
-            entities=[{"name": f"Entity {i}", "entity_type": "other"} for i in range(21)],
+            summary="Example.",
+            category=None,
+            memory_type=None,
+            tags=[],
+            entities=[
+                {"name": f"Entity {i}", "entity_type": "other"} for i in range(21)
+            ],
             importance=None,
         )
 

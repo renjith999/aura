@@ -30,9 +30,13 @@ def test_consumes_up_to_limit_then_rejects_without_increment(database):
     now = datetime(2026, 1, 1, tzinfo=UTC)
     with Session(engine) as session:
         repository = QueryEmbeddingRepository(session)
-        assert repository.consume_request(user_id=user_id, now=now, limit=2, window_seconds=60).allowed
+        assert repository.consume_request(
+            user_id=user_id, now=now, limit=2, window_seconds=60
+        ).allowed
         session.commit()
-        assert repository.consume_request(user_id=user_id, now=now, limit=2, window_seconds=60).allowed
+        assert repository.consume_request(
+            user_id=user_id, now=now, limit=2, window_seconds=60
+        ).allowed
         session.commit()
         decision = repository.consume_request(
             user_id=user_id, now=now + timedelta(seconds=1), limit=2, window_seconds=60

@@ -1,4 +1,3 @@
-
 import pytest
 import semantic_search
 
@@ -26,9 +25,17 @@ class FakeModel:
     def _vector(text):
         text = text.lower()
 
-        if any(word in text for word in ("python", "fastapi", "technology",
-                                          "technologies", "framework",
-                                          "language")):
+        if any(
+            word in text
+            for word in (
+                "python",
+                "fastapi",
+                "technology",
+                "technologies",
+                "framework",
+                "language",
+            )
+        ):
             return [1.0, 0.0, 0.0, 0.0]
 
         if "biryani" in text:
@@ -136,9 +143,7 @@ def test_semantic_search_respects_top_k(monkeypatch, fake_model):
 
 
 def test_memory_embeddings_are_cached(monkeypatch, fake_model):
-    memories = [
-        {"id": "mem-1", "content": "Aura uses Python and FastAPI"}
-    ]
+    memories = [{"id": "mem-1", "content": "Aura uses Python and FastAPI"}]
 
     monkeypatch.setattr(
         semantic_search,

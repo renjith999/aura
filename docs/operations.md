@@ -124,6 +124,12 @@ separate step. CI uses PostgreSQL 16 with pgvector. General API tests keep
 `TEST_DATABASE_URL` unset and use isolated SQLite fixtures. See the API README for
 the local test command and database safety instructions.
 
+In CI, the standalone Alembic head check runs in `aura_ci_migrations` with search
+path `aura_ci_migrations,public`; application tables and `alembic_version` stay out
+of `public`, which holds the pgvector extension used as a fallback by each
+integration test's unique schema. The ordinary `alembic upgrade head` command above
+is for the configured application database, not the integration test database.
+
 Embedding attempts are audited in `memory_embedding_attempts`. Configure
 `OPENAI_EMBEDDING_PRICING_VERSION` and `OPENAI_EMBEDDING_MODEL_PRICING` only with
 approved rates. The model-pricing setting is a JSON object keyed by exact returned

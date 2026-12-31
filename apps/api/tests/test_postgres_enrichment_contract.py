@@ -198,6 +198,15 @@ def postgres_schema(monkeypatch):
             connection.execute(text(f'CREATE SCHEMA "{schema}"'))
             schema_created = True
 
+        public_tables = set(inspect(admin_engine).get_table_names(schema="public"))
+        application_tables = public_tables.intersection(Base.metadata.tables)
+        if "alembic_version" in public_tables or application_tables:
+            pytest.fail(
+                "The PostgreSQL test database public schema must not contain an "
+                "Alembic version table or application tables. Run the standalone "
+                "migration check in a separate schema."
+            )
+
         scoped_url = base_url.set(
             query={**base_url.query, "options": f"-csearch_path={schema},public"}
         )
@@ -236,6 +245,17 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
     config = Config(str(API_ROOT / "alembic.ini"))
     command.upgrade(config, PRE_USAGE_REVISION)
     engine = create_engine(scoped_url)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT current_schema()")) == schema
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            PRE_USAGE_REVISION
+        )
+    inspector = inspect(engine)
+    pre_usage_columns = {
+        column["name"]
+        for column in inspector.get_columns("memory_enrichments", schema=schema)
+    }
+    assert "generation_id" not in pre_usage_columns
     now = datetime.now(UTC)
     with engine.begin() as connection:
         connection.execute(
@@ -260,6 +280,10 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
 
     command.upgrade(config, "head")
     inspector = inspect(engine)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "f1a2b3c4d5e6"
+        )
     assert "memory_enrichment_attempts" in inspector.get_table_names(schema=schema)
     assert "memory_embedding_attempts" in inspector.get_table_names(schema=schema)
     embedding_attempt_columns = {
@@ -283,10 +307,12 @@ def test_postgres_usage_migration_contract_and_downgrade(postgres_schema):
         and foreign_key["options"].get("ondelete") == "SET NULL"
         for foreign_key in embedding_attempt_fk
     )
-    assert "generation_id" in {
-        column["name"]
+    generation_column = next(
+        column
         for column in inspector.get_columns("memory_enrichments", schema=schema)
-    }
+        if column["name"] == "generation_id"
+    )
+    assert generation_column["nullable"] is False
     with engine.begin() as connection:
         generation = connection.scalar(
             text(
@@ -352,6 +378,11 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
     config = Config(str(API_ROOT / "alembic.ini"))
     command.upgrade(config, "d73a49c1f208")
     engine = create_engine(scoped_url)
+    historical_columns = {
+        column["name"]
+        for column in inspect(engine).get_columns("memory_embeddings", schema=schema)
+    }
+    assert "source_canonical" in historical_columns
     now = datetime.now(UTC)
 
     with engine.begin() as connection:
@@ -386,6 +417,7 @@ def test_postgres_memory_embedding_vector_migration(postgres_schema):
         for item in inspector.get_columns("memory_embeddings", schema=schema)
     }
     assert columns["vector"]["type"].__class__.__name__.lower() == "vector"
+    assert "source_canonical" not in columns
     assert "input_text" not in columns
 
     # Strategy identity is the composite primary key.

@@ -44,9 +44,31 @@ jobs:
           enable-cache: true
       - name: Install Python dependencies
         run: uv sync --project apps/api
+      - name: Prepare isolated PostgreSQL migration schema
+        working-directory: apps/api
+        run: |
+          uv run python - <<'PY'
+          import os
+
+          from sqlalchemy import create_engine, text
+
+          engine = create_engine(os.environ["DATABASE_URL"])
+          try:
+              with engine.begin() as connection:
+                  connection.execute(
+                      text("CREATE SCHEMA IF NOT EXISTS aura_ci_migrations")
+                  )
+                  connection.execute(
+                      text("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+                  )
+          finally:
+              engine.dispose()
+          PY
       - name: Apply database migrations
         working-directory: apps/api
         run: uv run alembic upgrade head
+        env:
+          DATABASE_URL: "postgresql+psycopg://postgres:postgres@localhost:5432/aura_aura62_test?options=-csearch_path%3Daura_ci_migrations%2Cpublic"
       - name: Run Python unit and API tests
         working-directory: apps/api
         run: uv run pytest --ignore=tests/test_postgres_enrichment_contract.py

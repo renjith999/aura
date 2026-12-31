@@ -499,22 +499,35 @@ The normal API suite uses isolated SQLite databases and does not need the local
 development database. The PostgreSQL integration suite contains 13 migration,
 query-embedding, worker concurrency, and semantic-search tests. Set
 `AURA62_POSTGRES_TEST_URL` to a disposable PostgreSQL database whose name ends in
-`_aura62_test`; the tests create and remove uniquely named schemas in that database.
-Never point this variable at a development or production database. Locally, the
-PostgreSQL tests skip when the variable is unset. In CI, missing configuration fails
-the test fixture, and the workflow runs this suite as a separate mandatory step.
+`_aura62_test`. Never point it at a development or production database. The database
+must have pgvector available, and the test role must be able to create schemas and
+extensions. Install the extension in `public`:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+```
+
+The integration fixture creates and removes a unique schema for each test. It uses
+`public` only as the pgvector fallback, so `public` must not contain application
+tables or `alembic_version`. The tests manage their own isolated Alembic revisions;
+do not run the ordinary application `alembic upgrade head` against the test
+database's `public` schema.
 
 ```powershell
 $env:AURA62_POSTGRES_TEST_URL = "postgresql+psycopg://<user>:<password>@<host>:5432/aura_aura62_test"
-uv run pytest tests/test_postgres_enrichment_contract.py
+uv run pytest -v tests/test_postgres_enrichment_contract.py
 uv run pytest --ignore=tests/test_postgres_enrichment_contract.py
 ```
 
-CI provisions PostgreSQL 16 with pgvector and configures the integration database.
-General API regression tests leave `TEST_DATABASE_URL` unset so they continue to use
-their isolated SQLite fixtures. The migration scenarios exercise Alembic upgrades and
-downgrades; the concurrent scenarios use independent PostgreSQL sessions. Provider
-calls use fakes and do not require OpenAI credentials.
+CI provisions PostgreSQL 16 with pgvector and uses the disposable
+`aura_aura62_test` database. Its standalone migration check creates
+`aura_ci_migrations` and runs Alembic with the search path
+`aura_ci_migrations,public`; application tables and `alembic_version` are created
+there, while the pgvector extension stays in `public`. The mandatory PostgreSQL
+integration step then runs the per-test schema suite. CI sets `CI=true`, so missing
+`AURA62_POSTGRES_TEST_URL` fails the fixture instead of skipping it. General API
+regression tests leave `TEST_DATABASE_URL` unset and continue to use isolated SQLite
+fixtures. Provider calls use fakes and do not require OpenAI credentials.
 
 Semantic search request example:
 

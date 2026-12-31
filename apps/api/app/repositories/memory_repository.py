@@ -67,7 +67,6 @@ class MemoryRepository:
         )
         return self.session.scalar(statement)
 
-
     def update(
         self,
         memory: Memory,
@@ -81,8 +80,7 @@ class MemoryRepository:
         update_data = data.model_dump(exclude_unset=True)
 
         content_changed = (
-            "content" in update_data
-            and update_data["content"] != memory.content
+            "content" in update_data and update_data["content"] != memory.content
         )
 
         try:
@@ -123,7 +121,6 @@ class MemoryRepository:
             self.session.refresh(memory)
 
             return memory
-
 
         except Exception:
             self.session.rollback()

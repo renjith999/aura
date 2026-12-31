@@ -29,6 +29,5 @@ def get_memory_enrichment_prompt(
         return _PROMPTS[selected_version]
     except KeyError as exc:
         raise ValueError(
-            f"Unsupported memory enrichment prompt version: "
-            f"{selected_version}"
+            f"Unsupported memory enrichment prompt version: {selected_version}"
         ) from exc

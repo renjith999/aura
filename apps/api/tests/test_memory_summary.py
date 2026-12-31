@@ -1,8 +1,7 @@
-
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest 
+import pytest
 from pydantic import ValidationError
 
 from app.prompts.memory_enrichment.registry import (
@@ -33,9 +32,7 @@ def create_valid_enrichment(summary: str | None) -> MemoryEnrichmentV1:
 
 
 def test_summary_accepts_valid_concise_text():
-    result = create_valid_enrichment(
-        "Planning to learn React Native next year."
-    )
+    result = create_valid_enrichment("Planning to learn React Native next year.")
 
     assert result.summary == "Planning to learn React Native next year."
 
@@ -76,9 +73,7 @@ def test_summary_rejects_more_than_500_characters():
 
 
 def test_summary_strips_leading_and_trailing_whitespace():
-    result = create_valid_enrichment(
-        "  Planning to learn React Native.  "
-    )
+    result = create_valid_enrichment("  Planning to learn React Native.  ")
 
     assert result.summary == "Planning to learn React Native."
 

@@ -1,4 +1,3 @@
-
 import hashlib
 
 import pytest
@@ -50,9 +49,7 @@ def create_test_enrichment(
         category="work",
         memory_type="fact",
         tags=["project", "development"],
-        entities=[
-            {"name": "Python", "entity_type": "technology"}
-        ],
+        entities=[{"name": "Python", "entity_type": "technology"}],
         importance=3,
         schema_version="1.0.0",
         prompt_version="1.4.0",
@@ -85,9 +82,9 @@ def test_content_update_resets_existing_enrichment_to_pending(repository_session
     assert enrichment.attempt_count == 0
     assert enrichment.summary is None
     assert enrichment.tags == []
-    assert enrichment.source_content_hash == hashlib.sha256(
-        b"Updated content"
-    ).hexdigest()
+    assert (
+        enrichment.source_content_hash == hashlib.sha256(b"Updated content").hexdigest()
+    )
 
 
 def test_title_update_preserves_existing_enrichment(repository_session):

@@ -184,7 +184,9 @@ class QueryEmbeddingUsageService:
                         if estimate
                         else self.pricing_version
                     ),
-                    response_received_at=(self._clock() if provider_succeeded else None),
+                    response_received_at=(
+                        self._clock() if provider_succeeded else None
+                    ),
                 )
             )
         except Exception as audit_error:
@@ -193,7 +195,9 @@ class QueryEmbeddingUsageService:
                 type(audit_error).__name__,
             )
 
-    def _record_terminal(self, operation: Callable[[QueryEmbeddingRepository], bool]) -> None:
+    def _record_terminal(
+        self, operation: Callable[[QueryEmbeddingRepository], bool]
+    ) -> None:
         updated = self._run_repository_operation(operation)
         if not updated:
             raise QueryEmbeddingAuditError("Query embedding attempt state conflict.")

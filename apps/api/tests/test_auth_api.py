@@ -272,8 +272,8 @@ def test_semantic_search_auth_session_closes_before_service_invocation(
         session.close = close
         return session
 
-    app.dependency_overrides[get_semantic_search_session_factory] = (
-        lambda: tracked_session_factory
+    app.dependency_overrides[get_semantic_search_session_factory] = lambda: (
+        tracked_session_factory
     )
 
     class SearchService:

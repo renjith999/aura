@@ -44,7 +44,9 @@ def _service(engine, **kwargs):
         "requested_model": "embed-requested",
         "request_limit": 20,
         "window_seconds": 60,
-        "pricing": {"embed-returned": OpenAIEmbeddingPricing(input_per_million=Decimal("2"))},
+        "pricing": {
+            "embed-returned": OpenAIEmbeddingPricing(input_per_million=Decimal("2"))
+        },
         "pricing_version": "price-v1",
         "session_factory": lambda: Session(engine),
     }
@@ -180,8 +182,11 @@ async def test_provider_failure_is_audited_safely_and_original_error_reraised(co
 
 
 @pytest.mark.asyncio
-async def test_configuration_failure_is_not_sent_and_cleanup_errors_are_suppressed(context):
+async def test_configuration_failure_is_not_sent_and_cleanup_errors_are_suppressed(
+    context,
+):
     engine, user_id, _ = context
+
     class ConstructionFailure:
         def __new__(cls):
             raise EmbeddingConfigurationError("private config details")
@@ -411,7 +416,9 @@ async def test_successful_cleanup_failure_keeps_result_and_succeeded_audit(conte
 
 
 @pytest.mark.asyncio
-async def test_attempt_creation_failure_prevents_provider_invocation(context, monkeypatch):
+async def test_attempt_creation_failure_prevents_provider_invocation(
+    context, monkeypatch
+):
     engine, user_id, _ = context
     constructed = []
 
